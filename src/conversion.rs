@@ -492,7 +492,7 @@ fn metadata_warnings(
             && source_tags
                 .get("ProfileDescription")
                 .is_some_and(|profile| profile.to_ascii_lowercase().contains("srgb"))
-            && jxl_color_encoding_present(output, tools);
+            && jxl_srgb_color_encoding_present(output, tools);
         if !intrinsic_srgb {
             warnings.push("missing ProfileDescription".to_string());
         }
@@ -517,7 +517,7 @@ fn metadata_warnings(
     Ok(warnings)
 }
 
-fn jxl_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
+fn jxl_srgb_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
     let Ok(tool) = tools.get("jxlinfo") else {
         return false;
     };
@@ -525,7 +525,7 @@ fn jxl_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
         return false;
     };
     output.status.success()
-        && String::from_utf8_lossy(&output.stdout).contains("Transfer function:")
+        && String::from_utf8_lossy(&output.stdout).contains("Transfer function: sRGB")
 }
 
 fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, String>> {
