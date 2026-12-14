@@ -179,6 +179,9 @@ pub fn encode_image(
                 if let Some(resampling) = seed.settings.text("resampling") {
                     command.arg(format!("--resampling={resampling}"));
                 }
+                if let Some(bit_depth) = seed.settings.integer("bit_depth") {
+                    command.arg(format!("--override_bitdepth={bit_depth}"));
+                }
             }
             command
         }

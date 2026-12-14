@@ -636,7 +636,11 @@ fn seed_bit_depth(codec: CodecKind, settings: &BTreeMap<String, serde_json::Valu
         {
             8
         }
-        CodecKind::Jxl => 16,
+        CodecKind::Jxl => settings
+            .get("bit_depth")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|depth| u32::try_from(depth).ok())
+            .unwrap_or(8),
         CodecKind::WebP | CodecKind::MozJpeg => 8,
     }
 }

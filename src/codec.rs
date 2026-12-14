@@ -172,6 +172,13 @@ pub fn codec_schemas() -> Vec<CodecSchema> {
                     user_overridable: true,
                 },
                 ParameterSchema {
+                    name: "bit_depth",
+                    parameter_type: ParameterType::Integer { min: 4, max: 32 },
+                    cli_flag: "--override_bitdepth",
+                    role: ParameterRole::Behavior,
+                    user_overridable: true,
+                },
+                ParameterSchema {
                     name: "resampling",
                     parameter_type: ParameterType::Enum {
                         variants: ["-1", "1", "2", "4", "8"]
@@ -334,6 +341,7 @@ fn add_jxl(seeds: &mut Vec<EncoderSeed>, fidelity: FidelityClass, resampling: &'
                 ("distance", Value::from(distance)),
                 ("effort", Value::from(effort)),
                 ("resampling", Value::from(resampling)),
+                ("bit_depth", Value::from(10)),
             ],
         ));
     }
