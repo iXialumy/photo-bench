@@ -388,17 +388,18 @@ fn write_benchmark_summary(
     statuses: &[photo_bench::tools::ToolStatus],
 ) -> Result<()> {
     std::fs::create_dir_all(workdir)?;
-    std::fs::write(
-        workdir.join("benchmark-summary.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "winner": outcome.winner,
-            "validation_evaluations": outcome.validation_evaluations,
-            "screening_evaluations": outcome.screening_evaluations,
-            "exhaustive": outcome.exhaustive,
-            "tool_versions": statuses.iter().filter_map(|status| {
-                status.version.clone().map(|version| (status.name.clone(), version))
-            }).collect::<std::collections::BTreeMap<_, _>>(),
-        }))?,
+    let summary_json = serde_json::to_string_pretty(&serde_json::json!({
+        "winner": outcome.winner,
+        "validation_evaluations": outcome.validation_evaluations,
+        "screening_evaluations": outcome.screening_evaluations,
+        "exhaustive": outcome.exhaustive,
+        "tool_versions": statuses.iter().filter_map(|status| {
+            status.version.clone().map(|version| (status.name.clone(), version))
+        }).collect::<std::collections::BTreeMap<_, _>>(),
+    }))?;
+    photo_bench::conversion::write_file_atomically(
+        &workdir.join("benchmark-summary.json"),
+        summary_json.as_bytes(),
     )?;
     let mut csv = String::from(
         "codec,fidelity,settings,average_output_size,average_encode_ms,ssim_mean,ssim_p05,butteraugli_max,passes\n",
@@ -417,7 +418,10 @@ fn write_benchmark_summary(
             evaluation.passes
         ));
     }
-    std::fs::write(workdir.join("benchmark-report.csv"), csv)?;
+    photo_bench::conversion::write_file_atomically(
+        &workdir.join("benchmark-report.csv"),
+        csv.as_bytes(),
+    )?;
     let rows = outcome
         .validation_evaluations
         .iter()
@@ -436,11 +440,12 @@ fn write_benchmark_summary(
             )
         })
         .collect::<String>();
-    std::fs::write(
-        workdir.join("benchmark-report.html"),
+    photo_bench::conversion::write_file_atomically(
+        &workdir.join("benchmark-report.html"),
         format!(
             "<!doctype html><meta charset=utf-8><title>photo-bench benchmark report</title><h1>photo-bench benchmark report</h1><table border=1><tr><th>codec</th><th>fidelity</th><th>settings</th><th>avg bytes</th><th>avg encode ms</th><th>ssim mean</th><th>ssim p05</th><th>butter max</th><th>pass</th></tr>{rows}</table>"
-        ),
+        )
+        .as_bytes(),
     )?;
     Ok(())
 }

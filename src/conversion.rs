@@ -1274,7 +1274,7 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
     Ok(())
 }
 
-fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     let temporary = unique_temporary_path(path);
     write_new_file(&temporary, contents)?;
     fs::rename(&temporary, path)?;
