@@ -586,7 +586,7 @@ fn verify_output(
     {
         oriented_dimensions(output)?
     } else {
-        let decoded = temporary_verify_png();
+        let decoded = temporary_verify_png()?;
         let apply_orientation = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
             && matches!(codec, CodecKind::WebP | CodecKind::MozJpeg)
             && source_has_orientation_transform(&image.path);
@@ -613,13 +613,12 @@ fn verify_output(
     Ok("decode-and-dimensions-ok".to_string())
 }
 
-fn temporary_verify_png() -> PathBuf {
+fn temporary_verify_png() -> Result<PathBuf> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "photo-bench-verify-{}-{}.png",
-        std::process::id(),
+    Ok(crate::pipeline::private_temp_dir()?.join(format!(
+        "verify-{}.png",
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+    )))
 }
 
 fn oriented_dimensions(path: &Path) -> Result<(u32, u32)> {

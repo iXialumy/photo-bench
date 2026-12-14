@@ -115,9 +115,8 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
         };
         static TEMPORARY_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        let temporary = std::env::temp_dir().join(format!(
-            "photo-bench-avif-{}-{}-{}.png",
-            std::process::id(),
+        let temporary = crate::pipeline::private_temp_dir()?.join(format!(
+            "avif-{}-{}.png",
             TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             sha256_file(path)?
         ));

@@ -34,6 +34,17 @@ impl ToolPaths {
     }
 }
 
+pub fn private_temp_dir() -> Result<PathBuf> {
+    let directory = std::env::temp_dir().join(format!("photo-bench-{}", std::process::id()));
+    fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderInputMode {
     Direct,
