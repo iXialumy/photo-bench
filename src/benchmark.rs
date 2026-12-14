@@ -97,10 +97,16 @@ pub fn run_benchmark(
     let references = prepare_references(&screening, &validation, workdir)?;
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
-    if inventory
-        .images
-        .iter()
-        .all(|image| image.chroma.as_deref() == Some("4:2:0"))
+    let full_chroma_required = profile.fidelity.iter().any(|requirement| {
+        requirement.dimension == "chroma"
+            && requirement.class == "full-chroma"
+            && requirement.strength == RequirementStrength::Required
+    });
+    if !full_chroma_required
+        && inventory
+            .images
+            .iter()
+            .all(|image| image.chroma.as_deref() == Some("4:2:0"))
     {
         seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
     }
@@ -169,7 +175,10 @@ pub fn run_benchmark(
 
     let validation_refinements = choose_validation_refinements(
         &validation_evaluations,
-        config.benchmark.refinement_budget / 2,
+        config
+            .benchmark
+            .refinement_budget
+            .saturating_sub(refinement_seeds.len()),
     );
     if !validation_refinements.is_empty() {
         let refined = evaluate_seeds(
@@ -648,11 +657,21 @@ fn group_evaluations<'a>(
 }
 
 fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSeed> {
-    let base_evaluation = group.iter().min_by(|left, right| {
-        effort_axis_value(left.codec, &left.settings)
-            .unwrap_or(0.0)
-            .total_cmp(&effort_axis_value(right.codec, &right.settings).unwrap_or(0.0))
-    })?;
+    let base_evaluation = if group.iter().any(|evaluation| evaluation.passes) {
+        group
+            .iter()
+            .filter(|evaluation| evaluation.passes)
+            .min_by(|left, right| {
+                left.average_output_size
+                    .total_cmp(&right.average_output_size)
+            })?
+    } else {
+        group.iter().min_by(|left, right| {
+            effort_axis_value(left.codec, &left.settings)
+                .unwrap_or(0.0)
+                .total_cmp(&effort_axis_value(right.codec, &right.settings).unwrap_or(0.0))
+        })?
+    };
     let mut seed = seed_from_evaluation(base_evaluation);
     let passing: Vec<f64> = group
         .iter()
