@@ -34,11 +34,17 @@ struct ConversionState {
     encoder_version: String,
     entries: BTreeMap<String, ConversionStateEntry>,
     #[serde(default)]
-    copied_sidecars: Vec<PathBuf>,
+    copied_sidecars: Vec<TrackedArtifact>,
     #[serde(default)]
-    copied_unsupported: Vec<PathBuf>,
+    copied_unsupported: Vec<TrackedArtifact>,
     #[serde(default)]
-    previous_artifacts: Vec<PathBuf>,
+    previous_artifacts: Vec<TrackedArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TrackedArtifact {
+    path: PathBuf,
+    sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +181,9 @@ pub fn convert_collection(
     let state_path = output_root.join(".photo-bench-conversion-state.json");
     let stored_state = load_conversion_state(&state_path);
     let previous_state = stored_state.clone();
+    if let Some(state) = stored_state.as_ref() {
+        check_state_artifacts_unmodified(state)?;
+    }
     check_existing_output_ownership(
         output_root,
         &inventory.images,
@@ -210,7 +219,7 @@ pub fn convert_collection(
             copied_unsupported: Vec::new(),
             previous_artifacts: previous_state
                 .as_ref()
-                .map(state_artifact_paths)
+                .map(state_artifacts)
                 .unwrap_or_default(),
         }
     };
@@ -240,15 +249,18 @@ pub fn convert_collection(
             let mut record = |conversion: &FileConversion, output_sha256: &str| {
                 state
                     .previous_artifacts
-                    .retain(|path| !same_file_path(path, &conversion.output));
+                    .retain(|artifact| !same_file_path(&artifact.path, &conversion.output));
                 if let Some(previous_entry) = state.entries.get(&key)
                     && previous_entry.output != conversion.output
                     && !state
                         .previous_artifacts
                         .iter()
-                        .any(|path| same_file_path(path, &previous_entry.output))
+                        .any(|artifact| same_file_path(&artifact.path, &previous_entry.output))
                 {
-                    state.previous_artifacts.push(previous_entry.output.clone());
+                    state.previous_artifacts.push(TrackedArtifact {
+                        path: previous_entry.output.clone(),
+                        sha256: previous_entry.output_sha256.clone(),
+                    });
                 }
                 state.entries.insert(
                     key.clone(),
@@ -286,8 +298,6 @@ pub fn convert_collection(
             let target =
                 reassociated_sidecar_path(output_root, image, sidecar, &files[index].output);
             ensure_output_parent(output_root, &target)?;
-            state.copied_sidecars.push(target.clone());
-            write_conversion_state(&state_path, &state)?;
             let sidecar_name = sidecar
                 .relative_path
                 .file_name()
@@ -302,11 +312,19 @@ pub fn convert_collection(
             } else {
                 copy_file_preserving_times(&sidecar.path, &staging)?;
             }
+            upsert_tracked_artifact(
+                &mut state.copied_sidecars,
+                TrackedArtifact {
+                    path: target.clone(),
+                    sha256: sha256_file(&staging)?,
+                },
+            );
+            write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&staging, &target)?;
             let _ = fs::remove_file(&staging);
             state
                 .previous_artifacts
-                .retain(|path| !same_file_path(path, &target));
+                .retain(|artifact| !same_file_path(&artifact.path, &target));
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
         }
@@ -317,29 +335,35 @@ pub fn convert_collection(
         if options.copy_unsupported {
             let target = output_root.join(&file.relative_path);
             ensure_output_parent(output_root, &target)?;
-            state.copied_unsupported.push(target.clone());
-            write_conversion_state(&state_path, &state)?;
+            let extension = file
+                .relative_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("bin");
+            let staging = crate::pipeline::private_temp_dir()?.join(format!(
+                "unsupported-{}.{extension}",
+                copied_unsupported.len()
+            ));
             if options.remove_gps {
-                let extension = file
-                    .relative_path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("bin");
-                let staging = crate::pipeline::private_temp_dir()?.join(format!(
-                    "unsupported-{}.{extension}",
-                    copied_unsupported.len()
-                ));
                 copy_redacted_file(&file.path, &staging, tools)?;
                 copy_file_times(&file.path, &staging)?;
                 fs::set_permissions(&staging, fs::metadata(&file.path)?.permissions())?;
-                copy_file_preserving_times(&staging, &target)?;
-                let _ = fs::remove_file(&staging);
             } else {
-                copy_file_preserving_times(&file.path, &target)?;
+                copy_file_preserving_times(&file.path, &staging)?;
             }
+            upsert_tracked_artifact(
+                &mut state.copied_unsupported,
+                TrackedArtifact {
+                    path: target.clone(),
+                    sha256: sha256_file(&staging)?,
+                },
+            );
+            write_conversion_state(&state_path, &state)?;
+            copy_file_preserving_times(&staging, &target)?;
+            let _ = fs::remove_file(&staging);
             state
                 .previous_artifacts
-                .retain(|path| !same_file_path(path, &target));
+                .retain(|artifact| !same_file_path(&artifact.path, &target));
             copied_unsupported.push(target.clone());
             expected_outputs.push(target);
         } else {
@@ -353,15 +377,15 @@ pub fn convert_collection(
             .iter()
             .any(|expected| same_file_path(expected, &entry.output))
     });
-    state.copied_sidecars.retain(|path| {
+    state.copied_sidecars.retain(|artifact| {
         expected_outputs
             .iter()
-            .any(|expected| same_file_path(expected, path))
+            .any(|expected| same_file_path(expected, &artifact.path))
     });
-    state.copied_unsupported.retain(|path| {
+    state.copied_unsupported.retain(|artifact| {
         expected_outputs
             .iter()
-            .any(|expected| same_file_path(expected, path))
+            .any(|expected| same_file_path(expected, &artifact.path))
     });
     write_conversion_state(&state_path, &state)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
@@ -383,15 +407,89 @@ pub fn convert_collection(
     })
 }
 
-fn state_artifact_paths(state: &ConversionState) -> Vec<PathBuf> {
+fn upsert_tracked_artifact(artifacts: &mut Vec<TrackedArtifact>, artifact: TrackedArtifact) {
+    if let Some(existing) = artifacts
+        .iter_mut()
+        .find(|existing| same_file_path(&existing.path, &artifact.path))
+    {
+        *existing = artifact;
+    } else {
+        artifacts.push(artifact);
+    }
+}
+
+fn state_artifacts(state: &ConversionState) -> Vec<TrackedArtifact> {
     state
         .entries
         .values()
-        .map(|entry| entry.output.clone())
+        .map(|entry| TrackedArtifact {
+            path: entry.output.clone(),
+            sha256: entry.output_sha256.clone(),
+        })
         .chain(state.copied_sidecars.iter().cloned())
         .chain(state.copied_unsupported.iter().cloned())
         .chain(state.previous_artifacts.iter().cloned())
         .collect()
+}
+
+fn validate_entry_output_unmodified(entry: &ConversionStateEntry) -> Result<()> {
+    if !entry.output.is_file() {
+        return Ok(());
+    }
+    let hash = sha256_file(&entry.output)?;
+    if hash != entry.output_sha256 && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
+    {
+        bail!(
+            "refusing to overwrite modified conversion output {}",
+            entry.output.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_tracked_artifact_unmodified(artifact: &TrackedArtifact) -> Result<()> {
+    if !artifact.path.is_file() {
+        return Ok(());
+    }
+    if sha256_file(&artifact.path)? != artifact.sha256 {
+        bail!(
+            "refusing to overwrite modified conversion artifact {}",
+            artifact.path.display()
+        );
+    }
+    Ok(())
+}
+
+fn entry_for_path<'a>(state: &'a ConversionState, path: &Path) -> Option<&'a ConversionStateEntry> {
+    state
+        .entries
+        .values()
+        .find(|entry| same_file_path(&entry.output, path))
+}
+
+fn validate_artifact_unmodified(state: &ConversionState, artifact: &TrackedArtifact) -> Result<()> {
+    if let Some(entry) = entry_for_path(state, &artifact.path) {
+        validate_entry_output_unmodified(entry)
+    } else {
+        validate_tracked_artifact_unmodified(artifact)
+    }
+}
+
+fn check_state_artifacts_unmodified(state: &ConversionState) -> Result<()> {
+    for entry in state.entries.values() {
+        validate_entry_output_unmodified(entry)?;
+    }
+    for artifact in state
+        .copied_sidecars
+        .iter()
+        .chain(state.copied_unsupported.iter())
+        .chain(state.previous_artifacts.iter())
+    {
+        if entry_for_path(state, &artifact.path).is_none() {
+            validate_tracked_artifact_unmodified(artifact)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_stale_state_artifacts(
@@ -407,16 +505,16 @@ fn remove_stale_state_artifacts(
         .iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-    let artifacts = state_artifact_paths(state);
-    for artifact in artifacts {
-        if !artifact.is_file() {
+    for artifact in state_artifacts(state) {
+        if !artifact.path.is_file() {
             continue;
         }
-        let canonical = artifact.canonicalize()?;
+        let canonical = artifact.path.canonicalize()?;
         if expected.contains(&canonical) || !canonical.starts_with(&root) {
             continue;
         }
-        fs::remove_file(artifact)?;
+        validate_artifact_unmodified(state, &artifact)?;
+        fs::remove_file(&artifact.path)?;
     }
     Ok(())
 }
@@ -898,9 +996,24 @@ fn check_existing_output_ownership(
                 .entries
                 .values()
                 .map(|entry| entry.output.as_path())
-                .chain(state.copied_sidecars.iter().map(PathBuf::as_path))
-                .chain(state.copied_unsupported.iter().map(PathBuf::as_path))
-                .chain(state.previous_artifacts.iter().map(PathBuf::as_path))
+                .chain(
+                    state
+                        .copied_sidecars
+                        .iter()
+                        .map(|artifact| artifact.path.as_path()),
+                )
+                .chain(
+                    state
+                        .copied_unsupported
+                        .iter()
+                        .map(|artifact| artifact.path.as_path()),
+                )
+                .chain(
+                    state
+                        .previous_artifacts
+                        .iter()
+                        .map(|artifact| artifact.path.as_path()),
+                )
                 .map(canonical_or_original)
                 .collect()
         })
