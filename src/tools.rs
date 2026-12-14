@@ -178,6 +178,12 @@ fn tool_version(path: &Path) -> Option<String> {
 }
 
 fn tool_version_is_acceptable(status: &ToolStatus) -> bool {
+    if matches!(status.name.as_str(), "cjpeg" | "djpeg") {
+        return status
+            .version
+            .as_deref()
+            .is_some_and(|version| version.to_ascii_lowercase().contains("mozjpeg"));
+    }
     if !matches!(status.name.as_str(), "avifenc" | "avifdec") {
         return true;
     }
@@ -506,6 +512,22 @@ mod tests {
             assert!(provided.contains(&tool), "{tool} is not provided");
         }
     }
+    #[test]
+    fn jpeg_tools_must_be_mozjpeg() {
+        fn status(version: &str) -> ToolStatus {
+            ToolStatus {
+                name: "cjpeg".into(),
+                source: ToolSource::System,
+                path: None,
+                version: Some(version.into()),
+            }
+        }
+        assert!(tool_version_is_acceptable(&status("mozjpeg version 5.0.0")));
+        assert!(!tool_version_is_acceptable(&status(
+            "libjpeg-turbo version 3.0.0"
+        )));
+    }
+
     #[test]
     fn avif_tool_versions_require_png_orientation_support() {
         assert!(parse_semver("Version: 1.4.2 (dav1d)").unwrap() >= (1, 4, 0));
