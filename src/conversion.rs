@@ -95,6 +95,13 @@ pub fn convert_collection(
         approximation: false,
     };
     crate::codec::validate_settings(seed.codec, &seed.settings)?;
+    if options.copy_unsupported {
+        check_unsupported_copy_collisions(
+            &inventory.images,
+            &inventory.unsupported,
+            codec_extension(seed.codec),
+        )?;
+    }
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
     let state_path = output_root.join(".photo-bench-conversion-state.json");
@@ -537,6 +544,33 @@ fn codec_extension(codec: CodecKind) -> &'static str {
     }
 }
 
+fn check_unsupported_copy_collisions(
+    images: &[InputImage],
+    unsupported: &[UnsupportedFile],
+    codec_extension: &str,
+) -> Result<()> {
+    let converted_paths: std::collections::HashSet<PathBuf> = images
+        .iter()
+        .map(|image| {
+            let mut relative = image.relative_path.clone();
+            relative.set_extension(codec_extension);
+            relative
+        })
+        .collect();
+    let collisions: Vec<_> = unsupported
+        .iter()
+        .filter(|file| converted_paths.contains(&file.relative_path))
+        .map(|file| file.relative_path.display().to_string())
+        .collect();
+    if !collisions.is_empty() {
+        bail!(
+            "unsupported files would overwrite converted outputs: {}",
+            collisions.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<()> {
     let mut names: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for image in images {
@@ -771,5 +805,46 @@ mod tests {
         };
         assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")]).is_err());
         assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")]).is_ok());
+    }
+
+    #[test]
+    fn detects_unsupported_copy_collisions() {
+        let image = |name: &str| InputImage {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+            width: 1,
+            height: 1,
+            sha256: name.into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+        };
+        let unsupported = |name: &str| UnsupportedFile {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+        };
+        assert!(
+            check_unsupported_copy_collisions(
+                &[image("trip.jpg")],
+                &[unsupported("trip.avif")],
+                "avif"
+            )
+            .is_err()
+        );
+        assert!(
+            check_unsupported_copy_collisions(
+                &[image("trip.jpg")],
+                &[unsupported("trip.txt")],
+                "avif"
+            )
+            .is_ok()
+        );
     }
 }
