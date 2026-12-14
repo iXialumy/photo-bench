@@ -40,7 +40,7 @@ enum ArchiveKind {
     ExifToolSource,
 }
 
-const JXL_TOOLS: &[&str] = &["cjxl", "djxl", "ssimulacra2", "butteraugli_main"];
+const JXL_TOOLS: &[&str] = &["cjxl", "djxl", "ssimulacra2", "butteraugli_main", "jxlinfo"];
 const AVIF_TOOLS: &[&str] = &["avifenc", "avifdec"];
 const WEBP_TOOLS: &[&str] = &["cwebp", "dwebp"];
 const MOZJPEG_TOOLS: &[&str] = &["cjpeg", "djpeg"];

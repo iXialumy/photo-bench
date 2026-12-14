@@ -209,7 +209,8 @@ fn resume_conversion(
     let reduction_percent = 100.0 * (1.0 - output_size as f64 / image.size_bytes.max(1) as f64);
     let verification = verify_output(image, &entry.output, codec, tools)?;
     let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct;
-    let metadata_warnings = metadata_warnings(&image.path, &entry.output, direct_input, tools)?;
+    let metadata_warnings =
+        metadata_warnings(&image.path, &entry.output, direct_input, codec, tools)?;
     if options.strict_metadata && !metadata_warnings.is_empty() {
         bail!(
             "strict metadata verification failed for {}: {}",
@@ -315,6 +316,7 @@ fn convert_one(
         &image.path,
         &output_path,
         mode == EncoderInputMode::Direct,
+        seed.codec,
         tools,
     )?;
     metadata_warnings.extend(copy_warnings);
@@ -387,15 +389,22 @@ fn metadata_warnings(
     source: &Path,
     output: &Path,
     direct_input: bool,
+    codec: CodecKind,
     tools: &ToolPaths,
 ) -> Result<Vec<String>> {
     let source_tags = exiftool_tags(source, tools)?;
     let output_tags = exiftool_tags(output, tools)?;
     let mut warnings = Vec::new();
-    for tag in ["Make", "Model", "DateTimeOriginal", "ProfileDescription"] {
+    for tag in ["Make", "Model", "DateTimeOriginal"] {
         if source_tags.contains_key(tag) && !output_tags.contains_key(tag) {
             warnings.push(format!("missing {tag}"));
         }
+    }
+    if source_tags.contains_key("ProfileDescription")
+        && !output_tags.contains_key("ProfileDescription")
+        && !(codec == CodecKind::Jxl && jxl_color_encoding_present(output, tools))
+    {
+        warnings.push("missing ProfileDescription".to_string());
     }
     if direct_input {
         if let (Some(source), Some(output)) = (
@@ -413,6 +422,17 @@ fn metadata_warnings(
         warnings.push("canonical output is not tagged as normal orientation".to_string());
     }
     Ok(warnings)
+}
+
+fn jxl_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
+    let Ok(tool) = tools.get("jxlinfo") else {
+        return false;
+    };
+    let Ok(output) = Command::new(tool).arg(path).output() else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).contains("Transfer function:")
 }
 
 fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, String>> {
