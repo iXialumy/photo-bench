@@ -103,6 +103,11 @@ pub fn convert_collection(
     if inventory.images.is_empty() {
         bail!("no supported input images found");
     }
+    if winner.codec == crate::codec::CodecKind::MozJpeg
+        && inventory.images.iter().any(|image| image.has_alpha)
+    {
+        bail!("MozJPEG cannot preserve alpha transparency in this input collection");
+    }
     check_output_collisions(output_root, &inventory.images)?;
     let seed = EncoderSeed {
         codec: winner.codec,
@@ -1157,6 +1162,7 @@ mod tests {
                 entropy: 0.0,
             },
             chroma: None,
+            has_alpha: false,
         };
         assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")]).is_err());
         assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")]).is_ok());
@@ -1179,6 +1185,7 @@ mod tests {
                 entropy: 0.0,
             },
             chroma: None,
+            has_alpha: false,
         };
         let unsupported = |name: &str| UnsupportedFile {
             path: PathBuf::from(name),

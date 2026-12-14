@@ -127,6 +127,10 @@ pub fn run_benchmark(
         seeds.push(crate::codec::jpeg_xl_lossless_seed());
     }
 
+    if inventory.images.iter().any(|image| image.has_alpha) {
+        seeds.retain(|seed| seed.codec != CodecKind::MozJpeg);
+    }
+
     seeds.retain(|seed| {
         fidelity_allowed(profile, seed.fidelity)
             || profile

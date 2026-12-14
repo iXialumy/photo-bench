@@ -28,6 +28,7 @@ pub struct InputImage {
     pub sha256: String,
     pub stats: VisualStats,
     pub chroma: Option<String>,
+    pub has_alpha: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +182,7 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
         sha256,
         stats,
         chroma: detect_jpeg_chroma(path),
+        has_alpha: image.color().has_alpha(),
     })
 }
 
@@ -509,6 +511,7 @@ mod tests {
                 entropy: 0.0,
             },
             chroma: None,
+            has_alpha: false,
         };
         let images = vec![image];
         let (screening, validation, exhaustive) = select_benchmark_images(&images, 50, 100, 30, 70);
@@ -534,6 +537,7 @@ mod tests {
                     entropy: 0.0,
                 },
                 chroma: None,
+                has_alpha: false,
             }
         }
         let images = vec![image("a"), image("a"), image("b")];
@@ -582,6 +586,7 @@ mod tests {
                     entropy: 0.0,
                 },
                 chroma: None,
+                has_alpha: false,
             }
         }
         let mut images = Vec::new();
