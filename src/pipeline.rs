@@ -35,22 +35,26 @@ impl ToolPaths {
 }
 
 pub fn private_temp_dir() -> Result<PathBuf> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DIRECTORY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut cached = DIRECTORY
+        .lock()
+        .map_err(|_| anyhow::anyhow!("private temporary directory lock poisoned"))?;
+    if let Some(directory) = cached.as_ref() {
+        return Ok(directory.clone());
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let directory = std::env::temp_dir().join(format!(
-        "photo-bench-{}-{nanos}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("photo-bench-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&directory)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
     }
+    *cached = Some(directory.clone());
     Ok(directory)
 }
 

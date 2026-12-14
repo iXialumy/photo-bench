@@ -225,21 +225,13 @@ pub fn convert_collection(
             ensure_output_parent(output_root, &target)?;
             state.copied_sidecars.push(target.clone());
             write_conversion_state(&state_path, &state)?;
-            let staging = output_root
-                .join(".photo-bench-tmp")
-                .join("sidecars")
-                .join(format!(
-                    "{}-{}",
-                    index,
-                    sidecar
-                        .relative_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                ));
-            if let Some(parent) = staging.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let sidecar_name = sidecar
+                .relative_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let staging = crate::pipeline::private_temp_dir()?
+                .join(format!("sidecar-{index}-{sidecar_name}"));
             if options.remove_gps {
                 copy_redacted_sidecar(&sidecar.path, &staging, tools)?;
                 copy_file_times(&sidecar.path, &staging)?;
