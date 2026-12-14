@@ -112,6 +112,9 @@ pub fn encode_image(
             if seed.settings.boolean("container") != Some(false) {
                 command.arg("--container=1");
             }
+            if seed.settings.boolean("lossless_jpeg") == Some(true) {
+                command.arg("--lossless_jpeg=1");
+            }
             if seed.settings.boolean("lossless_jpeg") == Some(false) {
                 command.arg("--lossless_jpeg=0");
                 if let Some(distance) = seed.settings.number("distance") {

@@ -258,7 +258,8 @@ fn convert_one(
     let encoded = workdir.join(format!("encoded.{extension}"));
     let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
     let encoded_size = fs::metadata(&encoded)?.len();
-    let reduction_percent = 100.0 * (1.0 - encoded_size as f64 / image.size_bytes.max(1) as f64);
+    let mut reduction_percent =
+        100.0 * (1.0 - encoded_size as f64 / image.size_bytes.max(1) as f64);
     let reduction_bytes = image.size_bytes as i64 - encoded_size as i64;
     let use_original = profile
         .size_reduction
@@ -284,6 +285,7 @@ fn convert_one(
         )?;
         action = "copied-original";
         output_size = image.size_bytes;
+        reduction_percent = 0.0;
     } else {
         fs::copy(&encoded, &final_output)?;
         copy_warnings = copy_metadata(
