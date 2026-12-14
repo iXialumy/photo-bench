@@ -825,7 +825,7 @@ fn choose_interactively(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 bail!("interactive selection cancelled")
             }
-            Err(_) => return Ok(automatic_winner),
+            Err(error) => return Err(error.into()),
         }
     }
     println!("passing candidates:");
