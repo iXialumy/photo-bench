@@ -46,6 +46,7 @@ pub struct AggregateEvaluation {
     pub codec: CodecKind,
     pub fidelity: FidelityClass,
     pub settings: BTreeMap<String, Value>,
+    #[serde(default)]
     pub approximation: bool,
     pub image_count: usize,
     pub error_count: usize,
@@ -56,6 +57,7 @@ pub struct AggregateEvaluation {
     pub ssimulacra2_p05: f64,
     pub butteraugli_max: f64,
     pub butteraugli_pnorm_mean: f64,
+    #[serde(default)]
     pub weighted_score: Option<f64>,
     pub passes: bool,
 }
