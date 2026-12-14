@@ -612,6 +612,7 @@ fn convert_one(
         options.remove_gps,
     )?;
     copy_file_times(&image.path, &converted_staged)?;
+    fs::set_permissions(&converted_staged, fs::metadata(&image.path)?.permissions())?;
     let converted_size = fs::metadata(&converted_staged)?.len();
     let mut reduction_percent =
         100.0 * (1.0 - converted_size as f64 / image.size_bytes.max(1) as f64);
