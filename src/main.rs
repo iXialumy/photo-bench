@@ -303,9 +303,13 @@ fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> 
     }
 }
 
-fn tool_versions_json(statuses: &[photo_bench::tools::ToolStatus]) -> Result<String> {
+fn tool_versions_json(
+    statuses: &[photo_bench::tools::ToolStatus],
+    required_tools: &std::collections::BTreeSet<&str>,
+) -> Result<String> {
     let versions: std::collections::BTreeMap<_, _> = statuses
         .iter()
+        .filter(|status| required_tools.contains(status.name.as_str()))
         .map(|status| {
             (
                 status.name.clone(),
@@ -328,19 +332,10 @@ fn execute_benchmark(
         config.codecs.allowlist = codecs;
     }
     let profile = load_profile(paths, profile_name)?;
-    let required_encoders = config
-        .codecs
-        .allowlist
-        .iter()
-        .map(|codec| {
-            codec
-                .parse::<photo_bench::codec::CodecKind>()
-                .map(|codec| encoder_tool_name(codec))
-        })
-        .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    let statuses = checked_tool_statuses(paths, &required_encoders)?;
+    let required_tools = benchmark_required_tools(input, &config.codecs.allowlist)?;
+    let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
-    let tool_versions_json = tool_versions_json(&statuses)?;
+    let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
     let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
     let cached = database.load_reusable_measurements(input, workdir, &tool_versions_json)?;
     let run_id = database.insert_run(
@@ -482,12 +477,12 @@ fn print_benchmark_outcome(outcome: &BenchmarkOutcome) {
 
 fn checked_tool_statuses(
     paths: &AppPaths,
-    required_encoders: &std::collections::BTreeSet<&str>,
+    required_tools: &std::collections::BTreeSet<&str>,
 ) -> Result<Vec<photo_bench::tools::ToolStatus>> {
     let statuses = detect_tools(paths);
     let missing: Vec<_> = missing_tools(&statuses)
         .into_iter()
-        .filter(|tool| required_encoders.contains(tool.as_str()) || !is_encoder_tool(tool))
+        .filter(|tool| required_tools.contains(tool.as_str()))
         .collect();
     if !missing.is_empty() {
         bail!(
@@ -498,18 +493,72 @@ fn checked_tool_statuses(
     Ok(statuses)
 }
 
-fn is_encoder_tool(tool: &str) -> bool {
-    matches!(tool, "cjxl" | "avifenc" | "cwebp" | "cjpeg")
-}
-
 fn checked_tools(
     paths: &AppPaths,
-    required_encoders: &std::collections::BTreeSet<&str>,
+    required_tools: &std::collections::BTreeSet<&str>,
 ) -> Result<ToolPaths> {
     Ok(ToolPaths::from_statuses(&checked_tool_statuses(
         paths,
-        required_encoders,
+        required_tools,
     )?))
+}
+
+fn benchmark_required_tools(
+    input: &Path,
+    codecs: &[String],
+) -> Result<std::collections::BTreeSet<&'static str>> {
+    let mut required = std::collections::BTreeSet::from(["ssimulacra2", "butteraugli_main"]);
+    for codec in codecs {
+        let codec = codec.parse::<photo_bench::codec::CodecKind>()?;
+        required.insert(encoder_tool_name(codec));
+        required.insert(decoder_tool_name(codec));
+    }
+    if input_has_avif(input) {
+        required.insert("avifdec");
+    }
+    Ok(required)
+}
+
+fn conversion_required_tools(
+    input: &Path,
+    codec: photo_bench::codec::CodecKind,
+) -> std::collections::BTreeSet<&'static str> {
+    let mut required = std::collections::BTreeSet::from([
+        encoder_tool_name(codec),
+        decoder_tool_name(codec),
+        "exiftool",
+    ]);
+    if codec == photo_bench::codec::CodecKind::Jxl {
+        required.insert("jxlinfo");
+    }
+    if input_has_avif(input) {
+        required.insert("avifdec");
+    }
+    required
+}
+
+fn input_has_avif(input: &Path) -> bool {
+    walkdir::WalkDir::new(input)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+        })
+}
+
+fn decoder_tool_name(codec: photo_bench::codec::CodecKind) -> &'static str {
+    match codec {
+        photo_bench::codec::CodecKind::Jxl => "djxl",
+        photo_bench::codec::CodecKind::Avif => "avifdec",
+        photo_bench::codec::CodecKind::WebP => "dwebp",
+        photo_bench::codec::CodecKind::MozJpeg => "djpeg",
+    }
 }
 
 fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<AggregateEvaluation> {
@@ -597,8 +646,8 @@ fn convert_with_winner(
     let profile = load_profile(paths, profile_name)?;
     let config = AppConfig::load(paths)?;
     let encoder = encoder_tool_name(winner.codec);
-    let required_encoders = std::collections::BTreeSet::from([encoder]);
-    let tools = checked_tools(paths, &required_encoders)?;
+    let required_tools = conversion_required_tools(input, winner.codec);
+    let tools = checked_tools(paths, &required_tools)?;
     let encoder_version = detect_tools(paths)
         .into_iter()
         .find(|status| status.name == encoder)
