@@ -405,7 +405,7 @@ fn install_mozjpeg(package: &PackageSpec, package_dir: &Path, bin_dir: &Path) ->
         .arg("-B")
         .arg(&build)
         .arg("-DCMAKE_BUILD_TYPE=Release")
-        .arg("-DENABLE_SHARED=FALSE")
+        .arg("-DBUILD_SHARED_LIBS=FALSE")
         .arg("-DPNG_SUPPORTED=FALSE")
         .arg("-DWITH_SIMD=1"))?;
     run(Command::new("cmake")
@@ -413,8 +413,9 @@ fn install_mozjpeg(package: &PackageSpec, package_dir: &Path, bin_dir: &Path) ->
         .arg(&build)
         .arg("--parallel"))?;
     for tool in package.provides {
-        let source_path = find_file(&build, tool)
-            .ok_or_else(|| anyhow::anyhow!("{} not found after MozJPEG build", tool))?;
+        let built_name = format!("{tool}-static");
+        let source_path = find_file(&build, &built_name)
+            .ok_or_else(|| anyhow::anyhow!("{} not found after MozJPEG build", built_name))?;
         let destination = bin_dir.join(tool);
         fs::copy(&source_path, &destination)?;
         make_executable(&destination)?;
