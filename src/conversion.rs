@@ -77,11 +77,14 @@ pub fn convert_collection(
     if input_root == output_root {
         bail!("input and output directories must be different");
     }
+    fs::create_dir_all(output_root)?;
+    if input_root.canonicalize()? == output_root.canonicalize()? {
+        bail!("input and output directories must not alias the same directory");
+    }
     let inventory = scan_collection(input_root)?;
     if inventory.images.is_empty() {
         bail!("no supported input images found");
     }
-    fs::create_dir_all(output_root)?;
     check_output_collisions(output_root, &inventory.images)?;
     let seed = EncoderSeed {
         codec: winner.codec,
