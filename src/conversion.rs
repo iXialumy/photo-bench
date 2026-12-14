@@ -472,6 +472,7 @@ fn convert_one(
         crate::pipeline::private_temp_dir()?.join(format!("conversion-{}", &image.sha256[..12]));
     let _ = fs::remove_dir_all(&workdir);
     fs::create_dir_all(&workdir)?;
+    let _cleanup = RemoveDirOnDrop(workdir.clone());
     let mode = encoder_input_mode(seed.codec, &image.path);
     let intermediate = prepare_intermediate(&image.path, mode, &workdir)?;
     let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
@@ -589,6 +590,14 @@ fn convert_one(
     }
     let _ = fs::remove_dir_all(&workdir);
     Ok(conversion)
+}
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn copy_redacted_sidecar(source: &Path, destination: &Path, tools: &ToolPaths) -> Result<()> {
