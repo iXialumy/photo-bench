@@ -148,6 +148,13 @@ pub fn run_benchmark(
     if inventory.images.iter().any(|image| image.has_alpha) {
         seeds.retain(|seed| seed.codec != CodecKind::MozJpeg);
     }
+    if inventory
+        .images
+        .iter()
+        .any(|image| image.width > 16_383 || image.height > 16_383)
+    {
+        seeds.retain(|seed| seed.codec != CodecKind::WebP);
+    }
 
     seeds.retain(|seed| {
         fidelity_allowed(profile, seed.codec, seed.fidelity, &seed.settings.values)

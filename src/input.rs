@@ -497,7 +497,7 @@ pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u3
         fs::create_dir_all(parent)?;
     }
     let temporary = unique_temporary_path(destination);
-    let write_result = (|| {
+    let write_result: Result<()> = (|| {
         let file = fs::File::options()
             .write(true)
             .create_new(true)
@@ -507,11 +507,17 @@ pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u3
             let _ = encoder.set_icc_profile(profile);
         }
         let color = image.color().into();
-        encoder.write_image(image.as_bytes(), image.width(), image.height(), color)
+        encoder.write_image(image.as_bytes(), image.width(), image.height(), color)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
     })();
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temporary);
-        return Err(error.into());
+        return Err(error);
     }
     fs::rename(&temporary, destination)?;
     Ok((image.width(), image.height()))

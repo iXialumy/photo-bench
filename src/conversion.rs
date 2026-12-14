@@ -115,6 +115,14 @@ pub fn convert_collection(
     {
         bail!("MozJPEG cannot preserve alpha transparency in this input collection");
     }
+    if winner.codec == crate::codec::CodecKind::WebP
+        && inventory
+            .images
+            .iter()
+            .any(|image| image.width > 16_383 || image.height > 16_383)
+    {
+        bail!("WebP cannot encode images larger than 16383 pixels in either dimension");
+    }
     if winner
         .settings
         .get("lossless_jpeg")
