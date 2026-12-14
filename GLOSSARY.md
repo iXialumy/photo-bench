@@ -24,6 +24,10 @@ _Avoid_: native tool, global tool
 The boundary that runs one quality metric, normalizes its output, and records the metric version for reproducibility.
 _Avoid_: metric wrapper, scorer
 
+**Codec adapter**:
+The boundary that encodes, decodes, validates capabilities, and records versioned settings for one image codec.
+_Avoid_: codec wrapper, encoder plugin
+
 **Quality profile**:
 A named set of metric constraints, boolean composition, and optional weighted scoring used to accept, reject, or rank codec configurations.
 _Avoid_: preset, quality setting
