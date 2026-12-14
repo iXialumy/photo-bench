@@ -929,10 +929,11 @@ fn image_sidecars<'a>(
                 .relative_path
                 .file_name()
                 .unwrap_or_default()
-                .to_string_lossy();
+                .to_string_lossy()
+                .to_ascii_lowercase();
             sidecar.relative_path.parent() == image.relative_path.parent()
-                && (sidecar_name == format!("{stem}.xmp")
-                    || sidecar_name == format!("{filename}.xmp"))
+                && (sidecar_name == format!("{stem}.xmp").to_ascii_lowercase()
+                    || sidecar_name == format!("{filename}.xmp").to_ascii_lowercase())
         })
         .collect()
 }
@@ -954,15 +955,17 @@ fn reassociated_sidecar_path(
         .unwrap_or_default()
         .to_string_lossy();
     let mut output_relative = image.relative_path.clone();
-    output_relative.set_file_name(if sidecar_name == format!("{stem}.xmp") {
-        format!("{stem}.xmp")
-    } else {
-        let extension = output_image
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default();
-        format!("{stem}.{extension}.xmp")
-    });
+    output_relative.set_file_name(
+        if sidecar_name.eq_ignore_ascii_case(&format!("{stem}.xmp")) {
+            format!("{stem}.xmp")
+        } else {
+            let extension = output_image
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            format!("{stem}.{extension}.xmp")
+        },
+    );
     output_root.join(output_relative)
 }
 
