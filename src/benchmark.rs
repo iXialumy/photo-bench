@@ -545,24 +545,19 @@ fn evaluate_group(
     let butteraugli_max = statistic(&butter_values, &MetricStat::Max).unwrap_or(f64::NAN);
     let butteraugli_pnorm_mean =
         statistic(&butter_pnorm_values, &MetricStat::Mean).unwrap_or(f64::NAN);
-    let weighted_score = profile.weighted_score(&BTreeMap::from([
-        (
-            ("ssimulacra2".to_string(), MetricStat::Mean),
-            ssimulacra2_mean,
-        ),
-        (
-            ("ssimulacra2".to_string(), MetricStat::Percentile(5)),
-            ssimulacra2_p05,
-        ),
-        (
-            ("butteraugli".to_string(), MetricStat::Max),
-            butteraugli_max,
-        ),
-        (
-            ("butteraugli_pnorm".to_string(), MetricStat::Mean),
-            butteraugli_pnorm_mean,
-        ),
-    ]));
+    let mut metric_values = BTreeMap::new();
+    for weighted in &profile.weights {
+        let values = match weighted.metric.as_str() {
+            "ssimulacra2" => &ssim_values,
+            "butteraugli" | "butteraugli_max" => &butter_values,
+            "butteraugli_pnorm" => &butter_pnorm_values,
+            _ => continue,
+        };
+        if let Some(value) = statistic(values, &weighted.statistic) {
+            metric_values.insert((weighted.metric.clone(), weighted.statistic.clone()), value);
+        }
+    }
+    let weighted_score = profile.weighted_score(&metric_values);
     AggregateEvaluation {
         codec,
         fidelity,
