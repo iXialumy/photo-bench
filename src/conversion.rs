@@ -1472,10 +1472,14 @@ fn unique_temporary_path(destination: &Path) -> PathBuf {
 
 fn write_new_file(path: &Path, contents: &[u8]) -> Result<fs::File> {
     use std::io::Write;
-    let mut file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
     file.write_all(contents)?;
     Ok(file)
 }
