@@ -8,6 +8,7 @@ use crate::pipeline::{
 use crate::profile::QualityProfile;
 use anyhow::{Context, Result, bail};
 use image::ImageDecoder;
+use moxcms::{ColorProfile, DataColorSpace, ToneReprCurve, Xyzd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -878,22 +879,28 @@ fn metadata_warnings(
             warnings.push(format!("missing EXIF {tag}"));
         }
     }
-    if let (Some(source_profile), Some(output_profile)) = (
-        source_tags.get("ProfileDescription"),
-        output_tags.get("ProfileDescription"),
-    ) && source_profile != output_profile
-    {
-        warnings.push("color profile changed".to_string());
-    }
-    if source_tags.contains_key("ProfileDescription")
-        && !output_tags.contains_key("ProfileDescription")
-    {
-        let intrinsic_srgb = codec == CodecKind::Jxl
-            && source_tags
-                .get("ProfileDescription")
-                .is_some_and(|profile| profile.to_ascii_lowercase().contains("srgb"))
-            && jxl_srgb_color_encoding_present(output, tools);
-        if !intrinsic_srgb {
+    if codec == CodecKind::Jxl {
+        if source_tags.contains_key("ProfileDescription")
+            && !jxl_color_profile_equivalent(
+                source,
+                output,
+                source_tags.get("ProfileDescription"),
+                tools,
+            )
+        {
+            warnings.push("missing or changed color profile".to_string());
+        }
+    } else {
+        if let (Some(source_profile), Some(output_profile)) = (
+            source_tags.get("ProfileDescription"),
+            output_tags.get("ProfileDescription"),
+        ) && source_profile != output_profile
+        {
+            warnings.push("color profile changed".to_string());
+        }
+        if source_tags.contains_key("ProfileDescription")
+            && !output_tags.contains_key("ProfileDescription")
+        {
             warnings.push("missing ProfileDescription".to_string());
         }
     }
@@ -915,6 +922,93 @@ fn metadata_warnings(
         warnings.push("canonical output is not tagged as normal orientation".to_string());
     }
     Ok(warnings)
+}
+
+fn image_icc_profile(path: &Path) -> Option<Vec<u8>> {
+    let mut decoder = image::ImageReader::open(path).ok()?.into_decoder().ok()?;
+    decoder.icc_profile().ok()?
+}
+
+fn tone_curve_equivalent(left: &ToneReprCurve, right: &ToneReprCurve) -> bool {
+    let Ok(left) = left.make_linear_evaluator() else {
+        return false;
+    };
+    let Ok(right) = right.make_linear_evaluator() else {
+        return false;
+    };
+    [0.1, 0.25, 0.5, 0.75, 0.9]
+        .into_iter()
+        .all(|value| (left.evaluate_value(value) - right.evaluate_value(value)).abs() <= 0.02)
+}
+
+fn xyz_equivalent(left: Xyzd, right: Xyzd) -> bool {
+    (left.x - right.x).abs() <= 0.002
+        && (left.y - right.y).abs() <= 0.002
+        && (left.z - right.z).abs() <= 0.002
+}
+
+fn icc_profiles_equivalent(left: &[u8], right: &[u8]) -> bool {
+    let Ok(left) = ColorProfile::new_from_slice(left) else {
+        return false;
+    };
+    let Ok(right) = ColorProfile::new_from_slice(right) else {
+        return false;
+    };
+    if left.color_space != right.color_space {
+        return false;
+    }
+    match left.color_space {
+        DataColorSpace::Rgb => {
+            xyz_equivalent(left.red_colorant, right.red_colorant)
+                && xyz_equivalent(left.green_colorant, right.green_colorant)
+                && xyz_equivalent(left.blue_colorant, right.blue_colorant)
+                && match (
+                    (&left.red_trc, &right.red_trc),
+                    (&left.green_trc, &right.green_trc),
+                    (&left.blue_trc, &right.blue_trc),
+                ) {
+                    ((Some(a), Some(b)), (Some(c), Some(d)), (Some(e), Some(f))) => {
+                        tone_curve_equivalent(a, b)
+                            && tone_curve_equivalent(c, d)
+                            && tone_curve_equivalent(e, f)
+                    }
+                    _ => false,
+                }
+        }
+        DataColorSpace::Gray => match (&left.gray_trc, &right.gray_trc) {
+            (Some(left), Some(right)) => tone_curve_equivalent(left, right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn jxl_color_profile_equivalent(
+    source: &Path,
+    output: &Path,
+    source_description: Option<&String>,
+    tools: &ToolPaths,
+) -> bool {
+    if source_description.is_some_and(|profile| profile.to_ascii_lowercase().contains("srgb"))
+        && jxl_srgb_color_encoding_present(output, tools)
+    {
+        return true;
+    }
+    let Some(source_icc) = image_icc_profile(source) else {
+        return false;
+    };
+    let decoded = match temporary_verify_png() {
+        Ok(decoded) => decoded,
+        Err(_) => return false,
+    };
+    let decode_result = decode_for_metric(CodecKind::Jxl, output, &decoded, false, source, tools);
+    let output_icc = if decode_result.is_ok() {
+        image_icc_profile(&decoded)
+    } else {
+        None
+    };
+    let _ = fs::remove_file(decoded);
+    output_icc.is_some_and(|output_icc| icc_profiles_equivalent(&source_icc, &output_icc))
 }
 
 fn jxl_srgb_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
@@ -1618,6 +1712,15 @@ pub fn html_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equivalent_encoded_icc_profiles_match_colorimetry() {
+        let adobe = ColorProfile::new_adobe_rgb().encode().unwrap();
+        let adobe_roundtrip = adobe.clone();
+        let srgb = ColorProfile::new_srgb().encode().unwrap();
+        assert!(icc_profiles_equivalent(&adobe, &adobe_roundtrip));
+        assert!(!icc_profiles_equivalent(&adobe, &srgb));
+    }
 
     #[test]
     fn interrupted_copy_replacement_accepts_previous_hash() {
