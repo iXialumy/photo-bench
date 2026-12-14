@@ -265,7 +265,11 @@ fn install_package(paths: &AppPaths, package: &PackageSpec) -> Result<()> {
     if !archive_path.exists() {
         download(package.url, &archive_path)?;
     }
-    verify_sha256(&archive_path, package.sha256)?;
+    if let Err(error) = verify_sha256(&archive_path, package.sha256) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(error
+            .context("downloaded archive checksum mismatch; removed partial or corrupt archive"));
+    }
 
     let package_dir = packages_dir.join(format!("{}-{}", package.id, package.version));
     if package_dir.exists() {
