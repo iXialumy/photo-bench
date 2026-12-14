@@ -596,8 +596,14 @@ fn convert_with_winner(
 ) -> Result<()> {
     let profile = load_profile(paths, profile_name)?;
     let config = AppConfig::load(paths)?;
-    let required_encoders = std::collections::BTreeSet::from([encoder_tool_name(winner.codec)]);
+    let encoder = encoder_tool_name(winner.codec);
+    let required_encoders = std::collections::BTreeSet::from([encoder]);
     let tools = checked_tools(paths, &required_encoders)?;
+    let encoder_version = detect_tools(paths)
+        .into_iter()
+        .find(|status| status.name == encoder)
+        .and_then(|status| status.version)
+        .unwrap_or_default();
     let report = convert_collection(
         input,
         output,
@@ -609,6 +615,7 @@ fn convert_with_winner(
             strict_metadata: strict_metadata || config.general.strict_metadata,
             remove_gps: remove_gps || config.general.remove_gps,
         },
+        &encoder_version,
     )?;
     let report_dir = output.join("photo-bench-report");
     write_report_files(&report, &report_dir)?;

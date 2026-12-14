@@ -30,6 +30,8 @@ struct ConversionState {
     remove_gps: bool,
     #[serde(default)]
     size_reduction_json: String,
+    #[serde(default)]
+    encoder_version: String,
     entries: BTreeMap<String, ConversionStateEntry>,
     #[serde(default)]
     copied_sidecars: Vec<PathBuf>,
@@ -81,6 +83,7 @@ pub fn convert_collection(
     profile: &QualityProfile,
     tools: &ToolPaths,
     options: ConversionOptions,
+    encoder_version: &str,
 ) -> Result<ConversionReport> {
     if input_root == output_root {
         bail!("input and output directories must be different");
@@ -138,6 +141,7 @@ pub fn convert_collection(
                 && state.settings == winner.settings
                 && state.remove_gps == options.remove_gps
                 && state.size_reduction_json == size_reduction_json
+                && state.encoder_version == encoder_version
         })
         .unwrap_or_else(|| ConversionState {
             codec: winner.codec.to_string(),
@@ -145,6 +149,7 @@ pub fn convert_collection(
             settings: winner.settings.clone(),
             remove_gps: options.remove_gps,
             size_reduction_json,
+            encoder_version: encoder_version.to_string(),
             entries: BTreeMap::new(),
             copied_sidecars: Vec::new(),
             copied_unsupported: Vec::new(),
