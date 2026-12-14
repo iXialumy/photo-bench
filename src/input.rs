@@ -456,16 +456,33 @@ fn webp_is_animated(path: &Path) -> bool {
     false
 }
 
-fn avif_is_animated(path: &Path) -> bool {
+pub fn avif_is_animated(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut bytes = [0u8; 256];
-    let Ok(length) = file.read(&mut bytes) else {
+    let mut header = [0u8; 16];
+    if file.read_exact(&mut header).is_err() || &header[4..8] != b"ftyp" {
         return false;
-    };
-    bytes[..length].windows(4).any(|window| window == b"avis")
+    }
+    let box_size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    if box_size < 16 {
+        return false;
+    }
+    let read_size = box_size.min(1024 * 1024);
+    let mut bytes = vec![0; read_size];
+    bytes[..16].copy_from_slice(&header);
+    if file.read_exact(&mut bytes[16..]).is_err() {
+        return false;
+    }
+    if &bytes[8..12] == b"avis" {
+        return true;
+    }
+    bytes[16..read_size]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| brand == b"avis")
 }
 
 fn png_is_animated(path: &Path) -> bool {
@@ -1160,7 +1177,7 @@ mod tests {
         assert!(webp_is_animated(&webp_path));
         let _ = fs::remove_file(webp_path);
 
-        let avif = b"\0\0\0\x20ftypavis\0\0\0\0avifavis";
+        let avif = b"\0\0\0\x18ftypavis\0\0\0\0avifavis";
         let avif_path = std::env::temp_dir().join(format!(
             "photo-bench-animated-avif-test-{}.avif",
             std::process::id()

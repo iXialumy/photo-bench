@@ -584,6 +584,7 @@ fn input_has_avif(input: &Path) -> bool {
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+                && !photo_bench::input::avif_is_animated(entry.path())
         })
 }
 
