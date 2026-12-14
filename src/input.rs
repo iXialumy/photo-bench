@@ -402,12 +402,12 @@ pub fn select_benchmark_images(
     screening_count: usize,
     validation_count: usize,
 ) -> (Vec<InputImage>, Vec<InputImage>, bool) {
-    if images.len() <= exhaustive_threshold {
-        return (images.to_vec(), images.to_vec(), true);
-    }
     let mut remaining = images.to_vec();
     remaining.sort_by(|left, right| left.sha256.cmp(&right.sha256));
     remaining.dedup_by(|next, previous| next.sha256 == previous.sha256);
+    if remaining.len() <= exhaustive_threshold {
+        return (images.to_vec(), images.to_vec(), true);
+    }
     let target_total = sampled_total.min(remaining.len());
     let screening_target = screening_count.min(target_total);
     let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
@@ -563,5 +563,35 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         assert!(tiff_has_multiple_pages(&path));
         let _ = fs::remove_file(path);
+    }
+    #[test]
+    fn duplicate_heavy_small_unique_set_is_exhaustive() {
+        fn image(hash: &str) -> InputImage {
+            InputImage {
+                path: PathBuf::new(),
+                relative_path: PathBuf::new(),
+                size_bytes: 1,
+                width: 1,
+                height: 1,
+                sha256: hash.into(),
+                stats: VisualStats {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    edge_density: 0.0,
+                    colorfulness: 0.0,
+                    entropy: 0.0,
+                },
+                chroma: None,
+            }
+        }
+        let mut images = Vec::new();
+        for index in 0..30 {
+            images.push(image(&format!("unique-{index}")));
+            images.push(image(&format!("unique-{index}")));
+        }
+        let (screening, validation, exhaustive) = select_benchmark_images(&images, 50, 100, 30, 70);
+        assert!(exhaustive);
+        assert_eq!(screening.len(), images.len());
+        assert_eq!(validation.len(), images.len());
     }
 }
