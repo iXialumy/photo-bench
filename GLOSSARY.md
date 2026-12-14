@@ -40,6 +40,10 @@ _Avoid_: manual mode, TUI mode
 The mode where photo-bench chooses the minimum-size codec configuration satisfying the selected **Quality profile**.
 _Avoid_: non-interactive mode, best codec mode
 
+**Feature-stratified sample**:
+A deterministic image sample selected to cover measurable visual and metadata characteristics rather than semantic scene labels.
+_Avoid_: representative sample, random sample
+
 **Quality profile**:
 A named set of metric constraints, boolean composition, and optional weighted scoring used to accept, reject, or rank codec configurations.
 _Avoid_: preset, quality setting
