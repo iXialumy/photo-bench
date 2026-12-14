@@ -309,7 +309,7 @@ pub fn convert_collection(
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("xmp"));
             if options.remove_gps && is_xmp {
                 let staging = crate::pipeline::private_temp_dir()?
-                    .join(format!("unsupported-xmp-{}", copied_unsupported.len()));
+                    .join(format!("unsupported-xmp-{}.xmp", copied_unsupported.len()));
                 copy_redacted_sidecar(&file.path, &staging, tools)?;
                 copy_file_times(&file.path, &staging)?;
                 fs::set_permissions(&staging, fs::metadata(&file.path)?.permissions())?;
