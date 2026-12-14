@@ -112,6 +112,13 @@ pub fn convert_collection(
     {
         bail!("MozJPEG cannot preserve alpha transparency in this input collection");
     }
+    let unmatched_sidecars = unmatched_sidecars(&inventory.images, &inventory.sidecars);
+    let unsupported_outputs: Vec<_> = inventory
+        .unsupported
+        .iter()
+        .chain(unmatched_sidecars.iter())
+        .cloned()
+        .collect();
     check_output_collisions(output_root, &inventory.images)?;
     let seed = EncoderSeed {
         codec: winner.codec,
@@ -125,10 +132,10 @@ pub fn convert_collection(
     if options.copy_unsupported {
         check_unsupported_copy_collisions(
             &inventory.images,
-            &inventory.unsupported,
+            &unsupported_outputs,
             codec_extension(seed.codec),
         )?;
-        check_reserved_output_collisions(&inventory.unsupported)?;
+        check_reserved_output_collisions(&unsupported_outputs)?;
     }
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
@@ -140,7 +147,7 @@ pub fn convert_collection(
         output_root,
         &inventory.images,
         &inventory.sidecars,
-        &inventory.unsupported,
+        &unsupported_outputs,
         options.copy_unsupported,
         codec_extension(seed.codec),
         stored_state.as_ref(),
@@ -265,7 +272,7 @@ pub fn convert_collection(
     }
     let mut copied_unsupported = Vec::new();
     let mut skipped_unsupported = Vec::new();
-    for file in inventory.unsupported {
+    for file in unsupported_outputs {
         if options.copy_unsupported {
             let target = output_root.join(&file.relative_path);
             ensure_output_parent(output_root, &target)?;
@@ -953,6 +960,13 @@ fn image_sidecars<'a>(
     image: &InputImage,
     sidecars: &'a [UnsupportedFile],
 ) -> Vec<&'a UnsupportedFile> {
+    sidecars
+        .iter()
+        .filter(|sidecar| sidecar_matches_image(image, sidecar))
+        .collect()
+}
+
+fn sidecar_matches_image(image: &InputImage, sidecar: &UnsupportedFile) -> bool {
     let stem = image
         .relative_path
         .file_stem()
@@ -963,19 +977,26 @@ fn image_sidecars<'a>(
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
+    let sidecar_name = sidecar
+        .relative_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    sidecar.relative_path.parent() == image.relative_path.parent()
+        && (sidecar_name == format!("{stem}.xmp").to_ascii_lowercase()
+            || sidecar_name == format!("{filename}.xmp").to_ascii_lowercase())
+}
+
+fn unmatched_sidecars(images: &[InputImage], sidecars: &[UnsupportedFile]) -> Vec<UnsupportedFile> {
     sidecars
         .iter()
         .filter(|sidecar| {
-            let sidecar_name = sidecar
-                .relative_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            sidecar.relative_path.parent() == image.relative_path.parent()
-                && (sidecar_name == format!("{stem}.xmp").to_ascii_lowercase()
-                    || sidecar_name == format!("{filename}.xmp").to_ascii_lowercase())
+            !images
+                .iter()
+                .any(|image| sidecar_matches_image(image, sidecar))
         })
+        .cloned()
         .collect()
 }
 
