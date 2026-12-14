@@ -19,3 +19,11 @@ _Avoid_: bundled dependency
 **System tool**:
 An external executable already installed through the operating system or manually by the user.
 _Avoid_: native tool, global tool
+
+**Metric adapter**:
+The boundary that runs one quality metric, normalizes its output, and records the metric version for reproducibility.
+_Avoid_: metric wrapper, scorer
+
+**Quality profile**:
+A named set of enabled metrics and thresholds used to accept or reject codec configurations.
+_Avoid_: preset, quality setting
