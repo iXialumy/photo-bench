@@ -637,7 +637,7 @@ fn copy_metadata(
         command.arg("-Orientation#=1");
     }
     if remove_gps {
-        command.arg("-gps*=");
+        command.arg("-gps*=").arg("-location*gps*=");
     }
     command.arg(output);
     let result = command.output().context("running exiftool")?;

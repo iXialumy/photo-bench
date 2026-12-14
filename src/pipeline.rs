@@ -154,7 +154,19 @@ pub fn encode_image(
         CodecKind::Jxl => {
             let mut command = Command::new(tools.get("cjxl")?);
             command.arg(input).arg(output).arg("--num_threads=1");
-            if seed.settings.boolean("container") != Some(false) {
+            if seed.settings.boolean("container") == Some(false) {
+                if seed.settings.boolean("lossless_jpeg") == Some(true) {
+                    anyhow::bail!(
+                        "JPEG XL container=false cannot preserve lossless JPEG reconstruction metadata"
+                    );
+                }
+                command
+                    .arg("--container=0")
+                    .arg("-x")
+                    .arg("strip=exif")
+                    .arg("-x")
+                    .arg("strip=xmp");
+            } else {
                 command.arg("--container=1").arg("--compress_boxes=0");
             }
             if seed.settings.boolean("lossless_jpeg") == Some(true) {

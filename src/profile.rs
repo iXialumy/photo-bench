@@ -405,7 +405,7 @@ impl<'a> BoolExprParser<'a> {
                 if let Some(begin) = start.take() {
                     tokens.push(&input[begin..index]);
                 }
-                if matches!(character, '(' | ')') {
+                if matches!(character, '(' | ')' | '!') {
                     tokens.push(&input[index..index + character.len_utf8()]);
                 }
             }
@@ -447,7 +447,7 @@ impl<'a> BoolExprParser<'a> {
     }
 
     fn parse_not(&mut self) -> Result<BoolExpr> {
-        if self.consume("not") {
+        if self.consume("not") || self.consume("!") {
             return Ok(BoolExpr::Not(Box::new(self.parse_not()?)));
         }
         self.parse_primary()
@@ -503,6 +503,13 @@ mod tests {
             ("b".to_string(), true),
             ("c".to_string(), false),
         ]);
+        assert!(expression.evaluate(&outcomes).unwrap());
+    }
+
+    #[test]
+    fn symbolic_negation_is_not_dropped() {
+        let expression = BoolExprParser::new("!a").parse().unwrap();
+        let outcomes = HashMap::from([("a".to_string(), false)]);
         assert!(expression.evaluate(&outcomes).unwrap());
     }
 
