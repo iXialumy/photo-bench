@@ -161,15 +161,43 @@ pub fn run_benchmark(
     }
 
     let validation_candidates = choose_validation_candidates(&screening_evaluations);
-    let mut validation_measurements = evaluate_seeds(
-        &validation_candidates,
-        &validation,
-        Stage::Validation,
-        &references,
-        workdir,
-        tools,
-        cached,
-    )?;
+    let mut validation_measurements = if exhaustive {
+        let mut cloned = Vec::new();
+        for measurement in &measurements {
+            if validation_candidates.iter().any(|candidate| {
+                candidate.codec == measurement.codec
+                    && candidate.fidelity == measurement.fidelity
+                    && candidate.settings.values == measurement.settings
+            }) {
+                cloned.push(VariantMeasurement {
+                    image_sha256: measurement.image_sha256.clone(),
+                    image_path: measurement.image_path.clone(),
+                    stage: Stage::Validation,
+                    codec: measurement.codec,
+                    fidelity: measurement.fidelity,
+                    settings: measurement.settings.clone(),
+                    approximation: measurement.approximation,
+                    encode_ms: measurement.encode_ms,
+                    output_size: measurement.output_size,
+                    ssimulacra2: measurement.ssimulacra2,
+                    butteraugli_max: measurement.butteraugli_max,
+                    butteraugli_pnorm: measurement.butteraugli_pnorm,
+                    error: measurement.error.clone(),
+                });
+            }
+        }
+        cloned
+    } else {
+        evaluate_seeds(
+            &validation_candidates,
+            &validation,
+            Stage::Validation,
+            &references,
+            workdir,
+            tools,
+            cached,
+        )?
+    };
     let mut validation_evaluations =
         evaluate_configurations(&validation_measurements, Stage::Validation, profile);
 
