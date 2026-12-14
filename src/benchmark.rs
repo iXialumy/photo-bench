@@ -573,8 +573,8 @@ fn choose_validation_refinements(
             continue;
         }
         let Some(best) = group.iter().max_by(|left, right| {
-            quality_axis_value(left.codec, &left.settings)
-                .partial_cmp(&quality_axis_value(right.codec, &right.settings))
+            quality_goodness(left.codec, &left.settings)
+                .partial_cmp(&quality_goodness(right.codec, &right.settings))
                 .unwrap_or(std::cmp::Ordering::Equal)
         }) else {
             continue;
@@ -609,43 +609,84 @@ fn group_evaluations<'a>(
 }
 
 fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSeed> {
-    let passing: Vec<_> = group
+    let base_evaluation = group.iter().min_by(|left, right| {
+        effort_axis_value(left.codec, &left.settings)
+            .unwrap_or(0.0)
+            .total_cmp(&effort_axis_value(right.codec, &right.settings).unwrap_or(0.0))
+    })?;
+    let mut seed = seed_from_evaluation(base_evaluation);
+    let passing: Vec<f64> = group
         .iter()
         .filter(|evaluation| evaluation.passes)
+        .filter_map(|evaluation| quality_goodness(evaluation.codec, &evaluation.settings))
         .collect();
-    let failing: Vec<_> = group
+    let failing: Vec<f64> = group
         .iter()
         .filter(|evaluation| !evaluation.passes)
+        .filter_map(|evaluation| quality_goodness(evaluation.codec, &evaluation.settings))
         .collect();
-    let base = if passing.is_empty() {
-        group.iter().max_by(|left, right| {
-            quality_axis_value(left.codec, &left.settings)
-                .partial_cmp(&quality_axis_value(right.codec, &right.settings))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?
-    } else if failing.is_empty() {
-        passing
-            .iter()
-            .min_by(|left, right| {
-                left.average_output_size
-                    .total_cmp(&right.average_output_size)
-            })
-            .copied()?
-    } else {
-        passing
-            .iter()
-            .min_by(|left, right| {
-                left.average_output_size
-                    .total_cmp(&right.average_output_size)
-            })
-            .copied()?
+    let (lower_endpoint, upper_endpoint) = match seed.codec {
+        CodecKind::Jxl => (-3.0, -0.1),
+        _ => (50.0, 100.0),
     };
-    let seed = seed_from_evaluation(base);
-    if passing.is_empty() {
-        step_quality_up(seed)
+    let target = if passing.is_empty() {
+        let best_failure = failing.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (best_failure + upper_endpoint) / 2.0
+    } else if failing.is_empty() {
+        let weakest_pass = passing.iter().copied().fold(f64::INFINITY, f64::min);
+        (weakest_pass + lower_endpoint) / 2.0
     } else {
-        step_quality_down(seed)
+        let weakest_pass = passing.iter().copied().fold(f64::INFINITY, f64::min);
+        let best_failure = failing.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if best_failure < weakest_pass {
+            (best_failure + weakest_pass) / 2.0
+        } else {
+            let all: Vec<_> = passing.iter().chain(failing.iter()).copied().collect();
+            let low = all.iter().copied().fold(f64::INFINITY, f64::min);
+            let high = all.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (low + high) / 2.0
+        }
+    };
+    set_quality_goodness(seed.codec, &mut seed.settings.values, target);
+    let key = serde_json::to_string(&seed.settings.values).unwrap_or_default();
+    if group
+        .iter()
+        .any(|evaluation| serde_json::to_string(&evaluation.settings).unwrap_or_default() == key)
+    {
+        None
+    } else {
+        Some(seed)
     }
+}
+
+fn quality_goodness(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
+    let axis = quality_axis_value(codec, settings)?;
+    Some(match codec {
+        CodecKind::Jxl => -axis,
+        _ => axis,
+    })
+}
+
+fn set_quality_goodness(codec: CodecKind, settings: &mut BTreeMap<String, Value>, goodness: f64) {
+    match codec {
+        CodecKind::Jxl => set_quality_axis(codec, settings, -goodness),
+        _ => set_quality_axis(codec, settings, goodness),
+    }
+}
+
+fn effort_axis_value(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
+    let key = match codec {
+        CodecKind::Jxl => "effort",
+        CodecKind::Avif => {
+            return settings
+                .get("speed")
+                .and_then(Value::as_f64)
+                .map(|speed| -speed);
+        }
+        CodecKind::WebP => "method",
+        CodecKind::MozJpeg => return Some(0.0),
+    };
+    settings.get(key).and_then(Value::as_f64)
 }
 
 fn seed_from_evaluation(evaluation: &AggregateEvaluation) -> EncoderSeed {
@@ -684,19 +725,6 @@ fn step_quality_up(mut seed: EncoderSeed) -> Option<EncoderSeed> {
     let next = match seed.codec {
         CodecKind::Jxl => (current * 0.85).max(0.1),
         _ => (current + (100.0 - current) * 0.5).min(100.0),
-    };
-    if (next - current).abs() < 0.01 {
-        return None;
-    }
-    set_quality_axis(seed.codec, &mut seed.settings.values, next);
-    Some(seed)
-}
-
-fn step_quality_down(mut seed: EncoderSeed) -> Option<EncoderSeed> {
-    let current = quality_axis_value(seed.codec, &seed.settings.values)?;
-    let next = match seed.codec {
-        CodecKind::Jxl => (current * 1.15).min(3.0),
-        _ => (current * 0.95).max(50.0),
     };
     if (next - current).abs() < 0.01 {
         return None;
