@@ -144,7 +144,7 @@ pub fn encode_image(
                     .arg("-x")
                     .arg(format!("icc_pathname={}", icc_path.display()));
             }
-            if seed.settings.boolean("lossless_jpeg") == Some(false) {
+            if seed.settings.boolean("lossless_jpeg") != Some(true) {
                 command.arg("--lossless_jpeg=0");
                 if let Some(distance) = seed.settings.number("distance") {
                     command.arg("-d").arg(format_number(distance));
