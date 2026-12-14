@@ -297,6 +297,7 @@ fn evaluate_seeds(
                     && measurement.codec == seed.codec
                     && measurement.fidelity == seed.fidelity
                     && measurement.image_sha256 == image.sha256
+                    && measurement.image_path == image.path
                     && serde_json::to_string(&measurement.settings).unwrap_or_default()
                         == settings_json
                     && measurement.error.is_none()
