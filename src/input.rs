@@ -168,6 +168,9 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
     if matches!(extension.as_str(), "tif" | "tiff") && tiff_has_multiple_pages(path) {
         bail!("multi-page TIFF inputs are not supported");
     }
+    if extension == "png" && png_is_animated(path) {
+        bail!("animated PNG inputs are not supported");
+    }
     let (image, _, _) = decode_source_image(path)?;
     let (width, height) = (image.width(), image.height());
     let stats = visual_stats(&image);
@@ -183,6 +186,35 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
         chroma: detect_jpeg_chroma(path),
         has_alpha: image.color().has_alpha(),
     })
+}
+
+fn png_is_animated(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut index = 8usize;
+    while let Some(length_end) = index.checked_add(4).filter(|end| *end <= bytes.len()) {
+        let length = u32::from_be_bytes(bytes[index..length_end].try_into().unwrap()) as usize;
+        let Some(kind_end) = length_end.checked_add(4).filter(|end| *end <= bytes.len()) else {
+            return false;
+        };
+        match &bytes[length_end..kind_end] {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => {}
+        }
+        let Some(next) = kind_end
+            .checked_add(length)
+            .and_then(|position| position.checked_add(4))
+        else {
+            return false;
+        };
+        index = next;
+    }
+    false
 }
 
 fn tiff_has_multiple_pages(path: &Path) -> bool {
@@ -570,6 +602,19 @@ mod tests {
         assert!(tiff_has_multiple_pages(&path));
         let _ = fs::remove_file(path);
     }
+    #[test]
+    fn detects_animated_pngs() {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(b"acTL");
+        bytes.extend_from_slice(&[0; 12]);
+        let path =
+            std::env::temp_dir().join(format!("photo-bench-apng-test-{}.png", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        assert!(png_is_animated(&path));
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn corrupt_bigtiff_offsets_do_not_panic() {
         let mut bytes = vec![b'I', b'I', 43, 0, 8, 0, 0, 0];
