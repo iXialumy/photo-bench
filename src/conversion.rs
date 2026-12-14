@@ -158,6 +158,7 @@ pub fn convert_collection(
         &inventory.images,
         codec_extension(winner.codec),
     )?;
+    check_sidecar_reassociation_collisions(&inventory.images, &inventory.sidecars)?;
     let seed = EncoderSeed {
         codec: winner.codec,
         fidelity: winner.fidelity,
@@ -1233,6 +1234,20 @@ fn image_sidecars<'a>(
         .collect()
 }
 
+fn sidecar_is_stem_form(image: &InputImage, sidecar: &UnsupportedFile) -> bool {
+    let stem = image
+        .relative_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    sidecar
+        .relative_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&format!("{stem}.xmp"))
+}
+
 fn sidecar_matches_image(image: &InputImage, sidecar: &UnsupportedFile) -> bool {
     let stem = image
         .relative_path
@@ -1255,6 +1270,44 @@ fn sidecar_matches_image(image: &InputImage, sidecar: &UnsupportedFile) -> bool 
             || sidecar_name == format!("{filename}.xmp").to_ascii_lowercase())
 }
 
+fn check_sidecar_reassociation_collisions(
+    images: &[InputImage],
+    sidecars: &[UnsupportedFile],
+) -> Result<()> {
+    let mut collisions = Vec::new();
+    for image in images {
+        let matches = image_sidecars(image, sidecars);
+        for stem_form in [true, false] {
+            let group: Vec<_> = matches
+                .iter()
+                .filter(|sidecar| sidecar_is_stem_form(image, sidecar) == stem_form)
+                .collect();
+            if group.len() > 1 {
+                collisions.push(format!(
+                    "{} both reassociate for {}",
+                    group
+                        .iter()
+                        .map(|sidecar| sidecar.relative_path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    image.relative_path.display()
+                ));
+            }
+        }
+    }
+    if !collisions.is_empty() {
+        bail!(
+            "XMP sidecar reassociation collisions:
+{}",
+            collisions.join(
+                "
+"
+            )
+        );
+    }
+    Ok(())
+}
+
 fn unmatched_sidecars(images: &[InputImage], sidecars: &[UnsupportedFile]) -> Vec<UnsupportedFile> {
     sidecars
         .iter()
@@ -1273,28 +1326,21 @@ fn reassociated_sidecar_path(
     sidecar: &UnsupportedFile,
     output_image: &Path,
 ) -> PathBuf {
-    let sidecar_name = sidecar
-        .relative_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
     let stem = image
         .relative_path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy();
     let mut output_relative = image.relative_path.clone();
-    output_relative.set_file_name(
-        if sidecar_name.eq_ignore_ascii_case(&format!("{stem}.xmp")) {
-            format!("{stem}.xmp")
-        } else {
-            let extension = output_image
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or_default();
-            format!("{stem}.{extension}.xmp")
-        },
-    );
+    output_relative.set_file_name(if sidecar_is_stem_form(image, sidecar) {
+        format!("{stem}.xmp")
+    } else {
+        let extension = output_image
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        format!("{stem}.{extension}.xmp")
+    });
     output_root.join(output_relative)
 }
 
@@ -1529,6 +1575,46 @@ mod tests {
         };
         assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")], "avif").is_err());
         assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")], "avif").is_ok());
+    }
+
+    #[test]
+    fn detects_case_variant_sidecar_collisions() {
+        let image = |name: &str| InputImage {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+            width: 1,
+            height: 1,
+            sha256: name.into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+            has_alpha: false,
+        };
+        let sidecar = |name: &str| UnsupportedFile {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+        };
+        assert!(
+            check_sidecar_reassociation_collisions(
+                &[image("a.jpg")],
+                &[sidecar("a.xmp"), sidecar("A.xmp")],
+            )
+            .is_err()
+        );
+        assert!(
+            check_sidecar_reassociation_collisions(
+                &[image("a.jpg")],
+                &[sidecar("a.xmp"), sidecar("a.jpg.xmp")],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
