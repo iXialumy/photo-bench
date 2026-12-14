@@ -4,7 +4,7 @@ use photo_bench::benchmark::{AggregateEvaluation, BenchmarkOutcome, run_benchmar
 use photo_bench::config::{AppConfig, AppPaths};
 use photo_bench::conversion::{ConversionOptions, convert_collection, write_report_files};
 use photo_bench::db::BenchmarkDatabase;
-use photo_bench::input::scan_collection;
+use photo_bench::input::{scan_collection, scan_collection_excluding};
 use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::QualityProfile;
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
@@ -335,14 +335,14 @@ fn execute_benchmark(
     let profile_name = profile_name.unwrap_or(&config.general.default_profile);
     let profile = load_profile(paths, profile_name)?;
     let input = input.canonicalize()?;
-    let inventory = scan_collection(&input)?;
+    fs::create_dir_all(workdir)?;
+    let workdir = &workdir.canonicalize()?;
+    let inventory = scan_collection_excluding(&input, std::slice::from_ref(workdir))?;
     let required_tools =
         benchmark_required_tools(&input, &config.codecs.allowlist, &inventory, &profile)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
-    fs::create_dir_all(workdir)?;
-    let workdir = &workdir.canonicalize()?;
     let private_dir = workdir.join(".photo-bench-private");
     #[cfg(unix)]
     {
