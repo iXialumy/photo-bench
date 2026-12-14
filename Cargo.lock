@@ -1700,6 +1700,7 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "tempfile",
+ "tiff",
  "toml",
  "walkdir",
  "which",

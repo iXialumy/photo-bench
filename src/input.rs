@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader};
+use image::{
+    DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
+};
 use moxcms::{
     Chromaticity, CicpColorPrimaries, CicpProfile, ColorPrimaries, ColorProfile, Layout,
     MatrixCoefficients, TransferCharacteristics, TransformOptions, XyY, curve_from_gamma,
@@ -356,6 +358,15 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
     let mut decoder = ImageReader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
         .into_decoder()?;
+    if matches!(
+        decoder.original_color_type(),
+        ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16
+    ) {
+        bail!(
+            "CMYK image inputs are not supported because their color conversion is not color-managed: {}",
+            path.display()
+        );
+    }
     let orientation = decoder.orientation()?;
     let mut icc = decoder.icc_profile()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -925,6 +936,18 @@ mod tests {
             image.to_rgb8().as_raw()[..3],
             control.to_rgb8().as_raw()[..3]
         );
+    }
+
+    #[test]
+    fn cmyk_images_are_rejected_before_unmanaged_rgb_conversion() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("cmyk.tif");
+        let file = fs::File::create(&source).unwrap();
+        let mut encoder = tiff::encoder::TiffEncoder::new(file).unwrap();
+        encoder
+            .write_image::<tiff::encoder::colortype::CMYK8>(1, 1, &[0, 128, 128, 0])
+            .unwrap();
+        assert!(decode_source_image(&source).is_err());
     }
 
     fn png_crc32(bytes: &[u8]) -> u32 {
