@@ -105,12 +105,11 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
         .unwrap_or_default()
         .to_ascii_lowercase();
     if extension == "avif" {
-        let decoder = which::which("avifdec").ok().or_else(|| {
-            crate::config::AppPaths::discover()
-                .ok()
-                .map(|paths| paths.tool_cache.join("bin").join("avifdec"))
-                .filter(|path| path.is_file())
-        });
+        let decoder = crate::config::AppPaths::discover()
+            .ok()
+            .map(|paths| paths.tool_cache.join("bin").join("avifdec"))
+            .filter(|path| path.is_file())
+            .or_else(|| which::which("avifdec").ok());
         let Some(decoder) = decoder else {
             bail!("avifdec is required to decode AVIF input");
         };
