@@ -28,6 +28,10 @@ _Avoid_: metric wrapper, scorer
 The boundary that encodes, decodes, validates capabilities, and records versioned settings for one image codec.
 _Avoid_: codec wrapper, encoder plugin
 
+**Input adapter**:
+The boundary that detects and decodes one accepted input image format into the normalized comparison representation.
+_Avoid_: file loader, importer
+
 **Codec allowlist**:
 The codecs eligible for benchmarking or selection in one run.
 _Avoid_: enabled codecs, supported codecs
