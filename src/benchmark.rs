@@ -628,8 +628,8 @@ fn choose_validation_candidates(evaluations: &[AggregateEvaluation]) -> Vec<Enco
                 .collect();
             let selected = if passing.is_empty() {
                 group.iter().max_by(|left, right| {
-                    quality_axis_value(left.codec, &left.settings)
-                        .partial_cmp(&quality_axis_value(right.codec, &right.settings))
+                    quality_goodness(left.codec, &left.settings)
+                        .partial_cmp(&quality_goodness(right.codec, &right.settings))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
             } else {
