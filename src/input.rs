@@ -474,14 +474,34 @@ pub fn visual_stats(image: &DynamicImage) -> VisualStats {
     }
 }
 
+fn unique_temporary_path(destination: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let file_name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    destination.with_file_name(format!(
+        ".{file_name}.photo-bench-{}-{nanos}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u32)> {
     let (image, icc, _) = decode_source_image(source)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = destination.with_extension("tmp");
+    let temporary = unique_temporary_path(destination);
     let write_result = (|| {
-        let file = fs::File::create(&temporary)?;
+        let file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         let mut encoder = image::codecs::png::PngEncoder::new(file);
         if let Some(profile) = icc {
             let _ = encoder.set_icc_profile(profile);

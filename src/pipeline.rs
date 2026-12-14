@@ -73,11 +73,8 @@ pub fn encoder_input_mode(codec: CodecKind, source: &Path) -> EncoderInputMode {
         .to_ascii_lowercase();
     let direct = match codec {
         CodecKind::Jxl => matches!(extension.as_str(), "jpg" | "jpeg" | "png"),
-        CodecKind::Avif => matches!(extension.as_str(), "jpg" | "jpeg" | "png"),
-        CodecKind::WebP => matches!(
-            extension.as_str(),
-            "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp"
-        ),
+        CodecKind::Avif => matches!(extension.as_str(), "jpg" | "jpeg"),
+        CodecKind::WebP => matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp"),
         CodecKind::MozJpeg => false,
     };
     if direct {

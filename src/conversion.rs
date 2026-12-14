@@ -459,9 +459,6 @@ fn convert_one(
     let mut relative = image.relative_path.clone();
     relative.set_extension(extension);
     let final_output = output_root.join(&relative);
-    if let Some(parent) = final_output.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let workdir =
         crate::pipeline::private_temp_dir()?.join(format!("conversion-{}", &image.sha256[..12]));
     let _ = fs::remove_dir_all(&workdir);
@@ -590,6 +587,7 @@ fn copy_redacted_sidecar(source: &Path, destination: &Path, tools: &ToolPaths) -
         .arg("-o")
         .arg(destination)
         .arg("-gps*=")
+        .arg("-location*gps*=")
         .arg(source)
         .output()
         .context("running exiftool")?;
@@ -1136,7 +1134,29 @@ fn ensure_output_parent(output_root: &Path, target: &Path) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| anyhow::anyhow!("output path has no parent"))?;
-    fs::create_dir_all(parent)?;
+    let relative = parent.strip_prefix(&root).map_err(|_| {
+        anyhow::anyhow!(
+            "output path escapes the output directory: {}",
+            target.display()
+        )
+    })?;
+    let mut current = root.clone();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                bail!(
+                    "output path traverses a non-directory or symlink: {}",
+                    current.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let parent = parent.canonicalize()?;
     if !parent.starts_with(&root) {
         bail!(

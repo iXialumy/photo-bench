@@ -442,11 +442,14 @@ fn evaluate_one_inner(
             .ok_or_else(|| anyhow::anyhow!("missing canonical reference"))?;
         measure(reference, &decoded, tools)?
     };
-    let output_size = fs::metadata(&encoded)?.len();
+    let result = (|| {
+        let output_size = fs::metadata(&encoded)?.len();
+        Ok((encode_ms, output_size, metrics))
+    })();
     // Temporary variants are deliberately removed after metric evaluation. The database/report
     // retains enough information to regenerate them.
     let _ = fs::remove_dir_all(&variant_dir);
-    Ok((encode_ms, output_size, metrics))
+    result
 }
 
 fn variant_id(seed: &EncoderSeed, image: &InputImage) -> String {
@@ -667,8 +670,8 @@ fn percentile(values: &[f64], percent: u8) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let rank = ((f64::from(percent) / 100.0) * (values.len() - 1) as f64).round() as usize;
-    values.get(rank).copied()
+    let rank = ((f64::from(percent) / 100.0) * values.len() as f64).ceil() as usize;
+    values.get(rank.saturating_sub(1)).copied()
 }
 
 fn choose_refinement_seeds(evaluations: &[AggregateEvaluation], budget: usize) -> Vec<EncoderSeed> {
@@ -931,6 +934,8 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(statistic(&[1.0, 2.0, 3.0], &MetricStat::Max), Some(3.0));
+        let values: Vec<_> = (1..=12).map(f64::from).collect();
+        assert_eq!(statistic(&values, &MetricStat::Percentile(5)), Some(1.0));
     }
 
     #[test]
