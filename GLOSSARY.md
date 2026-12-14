@@ -60,6 +60,10 @@ _Avoid_: gate, rule
 A required or preferred codec behavior inside a **Quality profile**, such as chroma subsampling or bit depth.
 _Avoid_: quality behavior, format setting
 
+**Fidelity-matched comparison**:
+A benchmark view where codecs are compared only through variants with equivalent fidelity behavior.
+_Avoid_: fair comparison, normalized comparison
+
 **Quality score**:
 A weighted numeric score derived from enabled metrics inside a **Quality profile**.
 _Avoid_: weighted average
