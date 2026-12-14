@@ -475,6 +475,7 @@ fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<Ag
         codec,
         fidelity: photo_bench::codec::FidelityClass::FullChroma,
         settings,
+        approximation: false,
         image_count: 0,
         error_count: 0,
         average_output_size: 0.0,
@@ -696,14 +697,19 @@ fn choose_interactively(
     println!("passing candidates:");
     for (index, evaluation) in passing.iter().enumerate() {
         println!(
-            "  {}. {} {} size={:.0} encode-ms={:.0} ssim-p05={:.2} butter-max={:.3}",
+            "  {}. {} {} size={:.0} encode-ms={:.0} ssim-p05={:.2} butter-max={:.3}{}",
             index + 1,
             evaluation.codec,
             evaluation.fidelity,
             evaluation.average_output_size,
             evaluation.average_encode_ms,
             evaluation.ssimulacra2_p05,
-            evaluation.butteraugli_max
+            evaluation.butteraugli_max,
+            if evaluation.approximation {
+                " approximation"
+            } else {
+                ""
+            }
         );
     }
     print!("choose candidate [automatic winner]: ");

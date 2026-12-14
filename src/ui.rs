@@ -42,13 +42,14 @@ fn picker_loop(
                 .iter()
                 .map(|candidate| {
                     ListItem::new(format!(
-                        "{} {}  size={:.0}  encode-ms={:.0}  ssim-p05={:.2}  butter-max={:.3}  {}",
+                        "{} {}  size={:.0}  encode-ms={:.0}  ssim-p05={:.2}  butter-max={:.3}  {}{}",
                         candidate.codec,
                         candidate.fidelity,
                         candidate.average_output_size,
                         candidate.average_encode_ms,
                         candidate.ssimulacra2_p05,
                         candidate.butteraugli_max,
+                        if candidate.approximation { " approximation " } else { "" },
                         serde_json::to_string(&candidate.settings).unwrap_or_default()
                     ))
                 })
