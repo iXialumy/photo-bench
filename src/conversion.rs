@@ -1085,10 +1085,13 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result<()> {
+    if directory.exists() && fs::symlink_metadata(directory)?.file_type().is_symlink() {
+        bail!("report directory must not be a symlink");
+    }
     fs::create_dir_all(directory)?;
-    fs::write(
-        directory.join("conversion-report.json"),
-        serde_json::to_string_pretty(report)?,
+    write_file_atomically(
+        &directory.join("conversion-report.json"),
+        serde_json::to_string_pretty(report)?.as_bytes(),
     )?;
     let mut csv = String::from(
         "source,output,action,source_size,output_size,reduction_percent,verification\n",
@@ -1105,7 +1108,7 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
             csv_escape(&file.verification)
         ));
     }
-    fs::write(directory.join("conversion-report.csv"), csv)?;
+    write_file_atomically(&directory.join("conversion-report.csv"), csv.as_bytes())?;
     let rows = report
         .files
         .iter()
@@ -1120,13 +1123,21 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
             )
         })
         .collect::<String>();
-    fs::write(
-        directory.join("conversion-report.html"),
+    write_file_atomically(
+        &directory.join("conversion-report.html"),
         format!(
             "<!doctype html><meta charset=utf-8><title>photo-bench conversion report</title><h1>photo-bench conversion report</h1><p>codec: {}</p><table border=1><tr><th>source</th><th>output</th><th>action</th><th>reduction</th><th>verification</th></tr>{rows}</table>",
             html_escape(&report.codec)
-        ),
+        )
+        .as_bytes(),
     )?;
+    Ok(())
+}
+
+fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    let temporary = unique_temporary_path(path);
+    write_new_file(&temporary, contents)?;
+    fs::rename(&temporary, path)?;
     Ok(())
 }
 
