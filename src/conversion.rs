@@ -158,6 +158,16 @@ pub fn convert_collection(
         });
     for image in &inventory.images {
         let key = image.relative_path.to_string_lossy().to_string();
+        if let Some(entry) = state.entries.get(&key)
+            && entry.source_sha256 == image.sha256
+            && entry.output.is_file()
+            && sha256_file(&entry.output).is_ok_and(|hash| hash != entry.output_sha256)
+        {
+            bail!(
+                "refusing to overwrite modified conversion output {}",
+                entry.output.display()
+            );
+        }
         let converted = if let Some(entry) = state.entries.get(&key).cloned()
             && entry.source_sha256 == image.sha256
             && entry.output.is_file()
