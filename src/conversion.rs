@@ -1426,7 +1426,14 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
     let result = (|| {
         let metadata = fs::metadata(source)?;
         let mut input = fs::File::open(source)?;
-        let mut output = write_new_file(&temporary, &[])?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(metadata.permissions().mode() & 0o777);
+        }
+        let mut output = options.open(&temporary)?;
         std::io::copy(&mut input, &mut output)?;
         drop(output);
         copy_file_times(source, &temporary)?;
