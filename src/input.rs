@@ -325,16 +325,17 @@ pub fn select_benchmark_images(
     if images.len() <= exhaustive_threshold {
         return (images.to_vec(), images.to_vec(), true);
     }
-    let target_total = sampled_total.min(images.len());
-    let screening_target = screening_count.min(target_total);
-    let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
     let mut remaining = images.to_vec();
     remaining.sort_by(|left, right| left.sha256.cmp(&right.sha256));
+    remaining.dedup_by(|next, previous| next.sha256 == previous.sha256);
+    let target_total = sampled_total.min(remaining.len());
+    let screening_target = screening_count.min(target_total);
+    let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
     let mut selected: Vec<InputImage> = Vec::new();
     if let Some(first) = remaining.first().cloned() {
         selected.push(first);
     }
-    while selected.len() < target_total && selected.len() < images.len() {
+    while selected.len() < target_total && selected.len() < remaining.len() {
         let mut best_index = 0usize;
         let mut best_distance = -1.0;
         for (index, candidate) in remaining.iter().enumerate() {
@@ -434,5 +435,38 @@ mod tests {
         assert!(exhaustive);
         assert_eq!(screening.len(), 1);
         assert_eq!(validation.len(), 1);
+    }
+    #[test]
+    fn sampled_selection_deduplicates_identical_photos() {
+        fn image(hash: &str) -> InputImage {
+            InputImage {
+                path: PathBuf::new(),
+                relative_path: PathBuf::new(),
+                size_bytes: 1,
+                width: 1,
+                height: 1,
+                sha256: hash.into(),
+                stats: VisualStats {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    edge_density: 0.0,
+                    colorfulness: 0.0,
+                    entropy: 0.0,
+                },
+                chroma: None,
+            }
+        }
+        let images = vec![image("a"), image("a"), image("b")];
+        let (screening, validation, exhaustive) = select_benchmark_images(&images, 1, 100, 30, 70);
+        assert!(!exhaustive);
+        assert_eq!(screening.len() + validation.len(), 2);
+        assert!(
+            screening
+                .iter()
+                .chain(&validation)
+                .filter(|image| image.sha256 == "a")
+                .count()
+                == 1
+        );
     }
 }
