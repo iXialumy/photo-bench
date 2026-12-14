@@ -200,11 +200,30 @@ pub fn convert_collection(
             ensure_output_parent(output_root, &target)?;
             state.copied_sidecars.push(target.clone());
             write_conversion_state(&state_path, &state)?;
-            copy_file_preserving_times(&sidecar.path, &target)?;
-            if options.remove_gps {
-                remove_gps_metadata(&target, tools)?;
-                copy_file_times(&sidecar.path, &target)?;
+            let staging = output_root
+                .join(".photo-bench-tmp")
+                .join("sidecars")
+                .join(format!(
+                    "{}-{}",
+                    index,
+                    sidecar
+                        .relative_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ));
+            if let Some(parent) = staging.parent() {
+                fs::create_dir_all(parent)?;
             }
+            if options.remove_gps {
+                copy_redacted_sidecar(&sidecar.path, &staging, tools)?;
+                copy_file_times(&sidecar.path, &staging)?;
+                fs::set_permissions(&staging, fs::metadata(&sidecar.path)?.permissions())?;
+            } else {
+                copy_file_preserving_times(&sidecar.path, &staging)?;
+            }
+            copy_file_preserving_times(&staging, &target)?;
+            let _ = fs::remove_file(&staging);
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
         }
@@ -472,17 +491,18 @@ fn convert_one(
     Ok(conversion)
 }
 
-fn remove_gps_metadata(path: &Path, tools: &ToolPaths) -> Result<()> {
+fn copy_redacted_sidecar(source: &Path, destination: &Path, tools: &ToolPaths) -> Result<()> {
     let result = Command::new(tools.get("exiftool")?)
-        .arg("-overwrite_original")
+        .arg("-o")
+        .arg(destination)
         .arg("-gps*=")
-        .arg(path)
+        .arg(source)
         .output()
         .context("running exiftool")?;
-    if !result.status.success() {
+    if !result.status.success() || !destination.is_file() {
         bail!(
-            "GPS removal failed for {}: {}{}",
-            path.display(),
+            "sidecar GPS redaction failed for {}: {}{}",
+            source.display(),
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
