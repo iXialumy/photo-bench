@@ -116,21 +116,31 @@ pub fn detect_tools(paths: &AppPaths) -> Vec<ToolStatus> {
 
 fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
     let managed = paths.tool_cache.join("bin").join(name);
-    if managed.is_file() {
-        return ToolStatus {
-            name: name.to_string(),
-            source: ToolSource::Managed,
-            version: tool_version(&managed),
-            path: Some(managed),
-        };
+    let managed_status = managed.is_file().then(|| ToolStatus {
+        name: name.to_string(),
+        source: ToolSource::Managed,
+        version: tool_version(&managed),
+        path: Some(managed),
+    });
+    if managed_status
+        .as_ref()
+        .is_some_and(tool_version_is_acceptable)
+    {
+        return managed_status.expect("managed status checked");
     }
     if let Ok(path) = which::which(name) {
-        return ToolStatus {
+        let system_status = ToolStatus {
             name: name.to_string(),
             source: ToolSource::System,
             version: tool_version(&path),
             path: Some(path),
         };
+        if tool_version_is_acceptable(&system_status) || managed_status.is_none() {
+            return system_status;
+        }
+    }
+    if let Some(managed_status) = managed_status {
+        return managed_status;
     }
     ToolStatus {
         name: name.to_string(),
