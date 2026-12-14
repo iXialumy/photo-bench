@@ -228,7 +228,13 @@ impl QualityProfile {
             }
         });
 
-        let ids: std::collections::HashSet<_> = constraints.iter().map(|c| c.id.as_str()).collect();
+        let mut unique_ids = std::collections::HashSet::new();
+        for constraint in &constraints {
+            if !unique_ids.insert(constraint.id.as_str()) {
+                bail!("duplicate constraint id `{}`", constraint.id);
+            }
+        }
+        let ids = unique_ids;
         for referenced in gate.referenced_constraints() {
             if !ids.contains(referenced) {
                 bail!("gate references unknown constraint `{referenced}`");
@@ -494,6 +500,17 @@ mod tests {
             ("c".to_string(), false),
         ]);
         assert!(expression.evaluate(&outcomes).unwrap());
+    }
+
+    #[test]
+    fn duplicate_constraint_ids_are_rejected() {
+        let result = QualityProfile::parse(
+            r##"profile "bad" {
+  constraint "same" metric="ssimulacra2" statistic="mean" op=">=" value=90.0
+  constraint "same" metric="ssimulacra2" statistic="min" op=">=" value=80.0
+}"##,
+        );
+        assert!(result.is_err());
     }
 
     #[test]
