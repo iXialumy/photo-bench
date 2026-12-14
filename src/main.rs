@@ -535,6 +535,7 @@ fn encoder_tool_name(codec: photo_bench::codec::CodecKind) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_with_winner(
     paths: &AppPaths,
     input: &Path,
@@ -585,6 +586,7 @@ fn convert_with_winner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_convert_command(
     paths: &AppPaths,
     input: &Path,
@@ -615,6 +617,7 @@ fn run_convert_command(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn guided_workflow(
     paths: &AppPaths,
     input: Option<PathBuf>,

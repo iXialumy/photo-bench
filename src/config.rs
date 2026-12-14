@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
     pub general: GeneralConfig,
@@ -43,17 +43,6 @@ pub struct SelectionConfig {
 #[serde(default)]
 pub struct CodecConfig {
     pub allowlist: Vec<String>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            benchmark: BenchmarkConfig::default(),
-            selection: SelectionConfig::default(),
-            codecs: CodecConfig::default(),
-        }
-    }
 }
 
 impl Default for GeneralConfig {

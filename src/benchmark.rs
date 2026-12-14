@@ -555,11 +555,13 @@ fn fidelity_allowed(profile: &QualityProfile, fidelity: FidelityClass) -> bool {
             requirement.dimension == "chroma"
                 && requirement.strength == RequirementStrength::Required
         })
-        .all(|requirement| match (requirement.class.as_str(), fidelity) {
-            ("full-chroma", FidelityClass::FullChroma) => true,
-            ("quarter-chroma", FidelityClass::QuarterChroma) => true,
-            ("source-exact", FidelityClass::SourceExact) => true,
-            _ => false,
+        .all(|requirement| {
+            matches!(
+                (requirement.class.as_str(), fidelity),
+                ("full-chroma", FidelityClass::FullChroma)
+                    | ("quarter-chroma", FidelityClass::QuarterChroma)
+                    | ("source-exact", FidelityClass::SourceExact)
+            )
         })
 }
 
@@ -670,9 +672,7 @@ fn choose_validation_refinements(
     seeds
 }
 
-fn group_evaluations<'a>(
-    evaluations: &'a [AggregateEvaluation],
-) -> Vec<Vec<&'a AggregateEvaluation>> {
+fn group_evaluations(evaluations: &[AggregateEvaluation]) -> Vec<Vec<&AggregateEvaluation>> {
     let mut groups: BTreeMap<(CodecKind, FidelityClass), Vec<&AggregateEvaluation>> =
         BTreeMap::new();
     for evaluation in evaluations {

@@ -109,7 +109,7 @@ pub fn detect_tools(paths: &AppPaths) -> Vec<ToolStatus> {
 }
 
 fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
-    if let Some(path) = which::which(name).ok() {
+    if let Ok(path) = which::which(name) {
         return ToolStatus {
             name: name.to_string(),
             source: ToolSource::System,

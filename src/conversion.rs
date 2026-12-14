@@ -146,9 +146,9 @@ pub fn convert_collection(
     }
     let mut copied_sidecars = Vec::new();
     for (index, image) in inventory.images.iter().enumerate() {
-        for sidecar in image_sidecars(input_root, image, &inventory.sidecars) {
+        for sidecar in image_sidecars(image, &inventory.sidecars) {
             let target =
-                reassociated_sidecar_path(output_root, image, &sidecar, &files[index].output);
+                reassociated_sidecar_path(output_root, image, sidecar, &files[index].output);
             copy_file_preserving_times(&sidecar.path, &target)?;
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
@@ -410,10 +410,9 @@ fn metadata_warnings(
         if let (Some(source), Some(output)) = (
             source_tags.get("Orientation"),
             output_tags.get("Orientation"),
-        ) {
-            if source != output {
-                warnings.push("orientation changed".to_string());
-            }
+        ) && source != output
+        {
+            warnings.push("orientation changed".to_string());
         }
     } else if output_tags
         .get("Orientation")
@@ -569,7 +568,6 @@ fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<
 }
 
 fn image_sidecars<'a>(
-    input_root: &Path,
     image: &InputImage,
     sidecars: &'a [UnsupportedFile],
 ) -> Vec<&'a UnsupportedFile> {
@@ -594,10 +592,6 @@ fn image_sidecars<'a>(
             sidecar.relative_path.parent() == image.relative_path.parent()
                 && (sidecar_name == format!("{stem}.xmp")
                     || sidecar_name == format!("{filename}.xmp"))
-        })
-        .map(|sidecar| {
-            let _ = input_root;
-            sidecar
         })
         .collect()
 }
