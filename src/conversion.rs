@@ -1,6 +1,6 @@
 use crate::benchmark::AggregateEvaluation;
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
-use crate::input::{InputImage, UnsupportedFile, scan_collection};
+use crate::input::{InputImage, UnsupportedFile, scan_collection_excluding};
 use crate::pipeline::{
     EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
     prepare_intermediate, source_has_orientation_transform,
@@ -88,6 +88,7 @@ pub fn convert_collection(
     tools: &ToolPaths,
     options: ConversionOptions,
     encoder_version: &str,
+    excluded_roots: &[PathBuf],
 ) -> Result<ConversionReport> {
     if input_root == output_root {
         bail!("input and output directories must be different");
@@ -104,7 +105,7 @@ pub fn convert_collection(
         bail!("input and output directories must not overlap");
     }
     let output_root = output_canonical.as_path();
-    let inventory = scan_collection(input_root)?;
+    let inventory = scan_collection_excluding(input_root, excluded_roots)?;
     if inventory.images.is_empty() {
         bail!("no supported input images found");
     }
@@ -300,7 +301,22 @@ pub fn convert_collection(
             ensure_output_parent(output_root, &target)?;
             state.copied_unsupported.push(target.clone());
             write_conversion_state(&state_path, &state)?;
-            copy_file_preserving_times(&file.path, &target)?;
+            let is_xmp = file
+                .relative_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("xmp"));
+            if options.remove_gps && is_xmp {
+                let staging = crate::pipeline::private_temp_dir()?
+                    .join(format!("unsupported-xmp-{}", copied_unsupported.len()));
+                copy_redacted_sidecar(&file.path, &staging, tools)?;
+                copy_file_times(&file.path, &staging)?;
+                fs::set_permissions(&staging, fs::metadata(&file.path)?.permissions())?;
+                copy_file_preserving_times(&staging, &target)?;
+                let _ = fs::remove_file(&staging);
+            } else {
+                copy_file_preserving_times(&file.path, &target)?;
+            }
             state
                 .previous_artifacts
                 .retain(|path| !same_file_path(path, &target));
@@ -979,13 +995,16 @@ fn check_output_collisions(
     }
     output_paths.sort();
     output_paths.dedup();
+    let output_path_set: std::collections::HashSet<&Path> =
+        output_paths.iter().map(PathBuf::as_path).collect();
     let nested: Vec<_> = output_paths
         .iter()
-        .filter_map(|parent| {
-            output_paths
-                .iter()
-                .find(|child| *child != parent && child.starts_with(parent))
-                .map(|child| (parent.clone(), child.clone()))
+        .filter_map(|child| {
+            child
+                .ancestors()
+                .skip(1)
+                .find(|parent| output_path_set.contains(parent))
+                .map(|parent| (parent.to_path_buf(), child.clone()))
         })
         .collect();
     if !nested.is_empty() {

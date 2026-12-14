@@ -36,9 +36,9 @@ impl BenchmarkDatabase {
                 approximation INTEGER NOT NULL,
                 encode_ms INTEGER NOT NULL,
                 output_size INTEGER NOT NULL,
-                ssimulacra2 REAL NOT NULL,
-                butteraugli_max REAL NOT NULL,
-                butteraugli_pnorm REAL NOT NULL,
+                ssimulacra2 REAL,
+                butteraugli_max REAL,
+                butteraugli_pnorm REAL,
                 error TEXT
             );
             CREATE INDEX IF NOT EXISTS measurements_lookup
@@ -100,9 +100,9 @@ impl BenchmarkDatabase {
                     measurement.approximation as i64,
                     measurement.encode_ms as i64,
                     measurement.output_size as i64,
-                    finite_or_zero(measurement.ssimulacra2),
-                    finite_or_zero(measurement.butteraugli_max),
-                    finite_or_zero(measurement.butteraugli_pnorm),
+                    finite_option(measurement.ssimulacra2),
+                    finite_option(measurement.butteraugli_max),
+                    finite_option(measurement.butteraugli_pnorm),
                     measurement.error,
                 ])?;
             }
@@ -142,9 +142,9 @@ impl BenchmarkDatabase {
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
-                    row.get::<_, f64>(9)?,
-                    row.get::<_, f64>(10)?,
-                    row.get::<_, f64>(11)?,
+                    row.get::<_, Option<f64>>(9)?,
+                    row.get::<_, Option<f64>>(10)?,
+                    row.get::<_, Option<f64>>(11)?,
                     row.get::<_, Option<String>>(12)?,
                 ))
             },
@@ -176,9 +176,9 @@ impl BenchmarkDatabase {
                 approximation: approximation != 0,
                 encode_ms: encode_ms as u64,
                 output_size: output_size as u64,
-                ssimulacra2,
-                butteraugli_max,
-                butteraugli_pnorm,
+                ssimulacra2: ssimulacra2.unwrap_or(f64::NAN),
+                butteraugli_max: butteraugli_max.unwrap_or(f64::NAN),
+                butteraugli_pnorm: butteraugli_pnorm.unwrap_or(f64::NAN),
                 error,
             });
         }
@@ -205,8 +205,8 @@ fn ensure_column(
     Ok(())
 }
 
-fn finite_or_zero(value: f64) -> f64 {
-    if value.is_finite() { value } else { 0.0 }
+fn finite_option(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
 }
 
 fn stage_name(stage: Stage) -> &'static str {

@@ -322,12 +322,12 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
 
 fn extract_package(package: &PackageSpec, archive: &Path, destination: &Path) -> Result<()> {
     match package.archive {
-        ArchiveKind::TarLzip => run(Command::new("tar")
-            .arg("--lzip")
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(destination)),
+        ArchiveKind::TarLzip => {
+            let archive_file = fs::File::open(archive)?;
+            let decoder = lzma_rust2::LzipReader::new(std::io::BufReader::new(archive_file));
+            tar::Archive::new(decoder).unpack(destination)?;
+            Ok(())
+        }
         ArchiveKind::TarGzip | ArchiveKind::MozjpegSource | ArchiveKind::ExifToolSource => {
             run(Command::new("tar")
                 .arg("-xzf")

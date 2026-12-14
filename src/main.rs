@@ -648,6 +648,7 @@ fn convert_with_winner(
     copy_unsupported: bool,
     strict_metadata: bool,
     remove_gps: bool,
+    excluded_roots: &[PathBuf],
 ) -> Result<()> {
     let config = AppConfig::load(paths)?;
     let profile_name = profile_name.unwrap_or(&config.general.default_profile);
@@ -672,6 +673,7 @@ fn convert_with_winner(
             remove_gps: remove_gps || config.general.remove_gps,
         },
         &encoder_version,
+        excluded_roots,
     )?;
     let report_dir = output.join("photo-bench-report");
     write_report_files(&report, &report_dir)?;
@@ -713,6 +715,11 @@ fn run_convert_command(
     strict_metadata: bool,
     remove_gps: bool,
 ) -> Result<()> {
+    let excluded_roots: Vec<PathBuf> = benchmark
+        .as_ref()
+        .and_then(|path| path.canonicalize().ok())
+        .into_iter()
+        .collect();
     let winner = if let Some(benchmark) = benchmark {
         winner_from_benchmark(
             &benchmark,
@@ -731,6 +738,7 @@ fn run_convert_command(
         copy_unsupported,
         strict_metadata,
         remove_gps,
+        &excluded_roots,
     )
 }
 
@@ -793,6 +801,7 @@ fn guided_workflow(
         copy_unsupported,
         strict_metadata,
         remove_gps,
+        &workdir.canonicalize().ok().into_iter().collect::<Vec<_>>(),
     )
 }
 

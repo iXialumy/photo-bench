@@ -46,6 +46,13 @@ pub struct InputInventory {
 }
 
 pub fn scan_collection(root: &Path) -> Result<InputInventory> {
+    scan_collection_excluding(root, &[])
+}
+
+pub fn scan_collection_excluding(
+    root: &Path,
+    excluded_roots: &[PathBuf],
+) -> Result<InputInventory> {
     if !root.is_dir() {
         bail!("input directory {} does not exist", root.display());
     }
@@ -56,7 +63,15 @@ pub fn scan_collection(root: &Path) -> Result<InputInventory> {
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            paths.push(entry.path().to_path_buf());
+            let path = entry.path();
+            if path.canonicalize().ok().is_some_and(|canonical| {
+                excluded_roots
+                    .iter()
+                    .any(|excluded| canonical.starts_with(excluded))
+            }) {
+                continue;
+            }
+            paths.push(path.to_path_buf());
         }
     }
     paths.sort();
