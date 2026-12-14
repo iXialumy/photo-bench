@@ -44,6 +44,12 @@ impl BenchmarkDatabase {
             CREATE INDEX IF NOT EXISTS measurements_lookup
                 ON measurements(run_id, image_sha256, stage, codec, fidelity, settings_json);",
         )?;
+        ensure_column(
+            &connection,
+            "runs",
+            "tool_versions_json",
+            "ALTER TABLE runs ADD COLUMN tool_versions_json TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(Self { connection })
     }
 
@@ -53,28 +59,19 @@ impl BenchmarkDatabase {
         workdir: &Path,
         profile_name: &str,
         profile_json: &str,
+        tool_versions_json: &str,
     ) -> Result<i64> {
         self.connection.execute(
-            "INSERT INTO runs(input_root, workdir, profile_name, profile_json) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO runs(input_root, workdir, profile_name, profile_json, tool_versions_json) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 input_root.to_string_lossy(),
                 workdir.to_string_lossy(),
                 profile_name,
-                profile_json
+                profile_json,
+                tool_versions_json
             ],
         )?;
         Ok(self.connection.last_insert_rowid())
-    }
-
-    pub fn latest_run(&self, input_root: &Path, workdir: &Path) -> Result<Option<i64>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM runs WHERE input_root = ?1 AND workdir = ?2 ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut rows = statement.query(params![
-            input_root.to_string_lossy(),
-            workdir.to_string_lossy()
-        ])?;
-        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
     }
 
     pub fn insert_measurements(
@@ -114,29 +111,44 @@ impl BenchmarkDatabase {
         Ok(())
     }
 
-    pub fn load_measurements(&self, run_id: i64) -> Result<Vec<VariantMeasurement>> {
+    pub fn load_reusable_measurements(
+        &self,
+        input_root: &Path,
+        workdir: &Path,
+        tool_versions_json: &str,
+    ) -> Result<Vec<VariantMeasurement>> {
         let mut statement = self.connection.prepare(
-            "SELECT image_sha256, image_path, stage, codec, fidelity, settings_json, approximation,
-                    encode_ms, output_size, ssimulacra2, butteraugli_max, butteraugli_pnorm, error
-             FROM measurements WHERE run_id = ?1",
+            "SELECT m.image_sha256, m.image_path, m.stage, m.codec, m.fidelity, m.settings_json,
+                    m.approximation, m.encode_ms, m.output_size, m.ssimulacra2, m.butteraugli_max,
+                    m.butteraugli_pnorm, m.error
+             FROM measurements m
+             JOIN runs r ON r.id = m.run_id
+             WHERE r.input_root = ?1 AND r.workdir = ?2 AND r.tool_versions_json = ?3",
         )?;
-        let rows = statement.query_map(params![run_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, f64>(9)?,
-                row.get::<_, f64>(10)?,
-                row.get::<_, f64>(11)?,
-                row.get::<_, Option<String>>(12)?,
-            ))
-        })?;
+        let rows = statement.query_map(
+            params![
+                input_root.to_string_lossy(),
+                workdir.to_string_lossy(),
+                tool_versions_json
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, f64>(9)?,
+                    row.get::<_, f64>(10)?,
+                    row.get::<_, f64>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                ))
+            },
+        )?;
         let mut measurements = Vec::new();
         for row in rows {
             let (
@@ -172,6 +184,25 @@ impl BenchmarkDatabase {
         }
         Ok(measurements)
     }
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    alteration: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    if columns
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column)
+    {
+        return Ok(());
+    }
+    connection.execute(alteration, [])?;
+    Ok(())
 }
 
 fn finite_or_zero(value: f64) -> f64 {

@@ -71,6 +71,8 @@ pub struct BenchmarkOutcome {
     pub exhaustive: bool,
 }
 
+pub type MeasurementSink<'a> = dyn Fn(&VariantMeasurement) + Send + Sync + 'a;
+
 pub fn run_benchmark(
     input_root: &Path,
     workdir: &Path,
@@ -78,6 +80,7 @@ pub fn run_benchmark(
     profile: &QualityProfile,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
+    sink: Option<&MeasurementSink<'_>>,
 ) -> Result<BenchmarkOutcome> {
     fs::create_dir_all(workdir)?;
     let inventory = scan_collection(input_root)?;
@@ -140,6 +143,7 @@ pub fn run_benchmark(
         workdir,
         tools,
         cached,
+        sink,
     )?;
     let mut screening_evaluations =
         evaluate_configurations(&measurements, Stage::Screening, profile);
@@ -155,6 +159,7 @@ pub fn run_benchmark(
             workdir,
             tools,
             cached,
+            sink,
         )?;
         measurements.extend(refined);
         screening_evaluations = evaluate_configurations(&measurements, Stage::Screening, profile);
@@ -196,6 +201,7 @@ pub fn run_benchmark(
             workdir,
             tools,
             cached,
+            sink,
         )?
     };
     let mut validation_evaluations =
@@ -217,6 +223,7 @@ pub fn run_benchmark(
             workdir,
             tools,
             cached,
+            sink,
         )?;
         validation_measurements.extend(refined);
         validation_evaluations =
@@ -269,6 +276,7 @@ fn filter_codecs(seeds: &mut Vec<EncoderSeed>, allowlist: &[String]) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_seeds(
     seeds: &[EncoderSeed],
     images: &[InputImage],
@@ -277,6 +285,7 @@ fn evaluate_seeds(
     workdir: &Path,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
+    sink: Option<&MeasurementSink<'_>>,
 ) -> Result<Vec<VariantMeasurement>> {
     let mut reused = Vec::new();
     let mut tasks = Vec::new();
@@ -311,6 +320,9 @@ fn evaluate_seeds(
         .par_iter()
         .map(|(seed, image)| {
             let result = evaluate_one(seed, image, stage, references, &stage_dir, tools);
+            if let Some(sink) = sink {
+                sink(&result);
+            }
             progress.inc(1);
             result
         })

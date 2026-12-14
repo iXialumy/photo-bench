@@ -303,6 +303,19 @@ fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> 
     }
 }
 
+fn tool_versions_json(statuses: &[photo_bench::tools::ToolStatus]) -> Result<String> {
+    let versions: std::collections::BTreeMap<_, _> = statuses
+        .iter()
+        .map(|status| {
+            (
+                status.name.clone(),
+                status.version.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    Ok(serde_json::to_string(&versions)?)
+}
+
 fn execute_benchmark(
     paths: &AppPaths,
     input: &Path,
@@ -317,41 +330,50 @@ fn execute_benchmark(
     let profile = load_profile(paths, profile_name)?;
     let statuses = checked_tool_statuses(paths)?;
     let tools = ToolPaths::from_statuses(&statuses);
+    let tool_versions_json = tool_versions_json(&statuses)?;
     let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
-    let cached = database
-        .latest_run(input, workdir)?
-        .map(|run_id| database.load_measurements(run_id))
-        .transpose()?
-        .unwrap_or_default();
-    let cached_keys: std::collections::HashSet<_> = cached.iter().map(measurement_key).collect();
-    let outcome = run_benchmark(input, workdir, &config, &profile, &tools, &cached)?;
+    let cached = database.load_reusable_measurements(input, workdir, &tool_versions_json)?;
     let run_id = database.insert_run(
         input,
         workdir,
         &profile.name,
         &serde_json::to_string(&profile)?,
+        &tool_versions_json,
     )?;
-    let new_measurements: Vec<_> = outcome
-        .measurements
-        .iter()
-        .filter(|measurement| !cached_keys.contains(&measurement_key(measurement)))
-        .cloned()
-        .collect();
-    database.insert_measurements(run_id, &new_measurements)?;
+    let database = std::sync::Mutex::new(database);
+    let persistence_errors = std::sync::Mutex::new(Vec::new());
+    let sink = |measurement: &photo_bench::benchmark::VariantMeasurement| {
+        let result = database
+            .lock()
+            .expect("benchmark database mutex poisoned")
+            .insert_measurements(run_id, std::slice::from_ref(measurement));
+        if let Err(error) = result {
+            persistence_errors
+                .lock()
+                .expect("persistence error mutex poisoned")
+                .push(error.to_string());
+        }
+    };
+    let outcome = run_benchmark(
+        input,
+        workdir,
+        &config,
+        &profile,
+        &tools,
+        &cached,
+        Some(&sink),
+    )?;
+    let persistence_errors = persistence_errors
+        .into_inner()
+        .expect("persistence error mutex poisoned");
+    if !persistence_errors.is_empty() {
+        bail!(
+            "benchmark measurement persistence failed: {}",
+            persistence_errors.join("; ")
+        );
+    }
     write_benchmark_summary(workdir, &outcome, &statuses)?;
     Ok(outcome)
-}
-
-fn measurement_key(measurement: &photo_bench::benchmark::VariantMeasurement) -> String {
-    format!(
-        "{}:{:?}:{}:{}:{}:{}",
-        measurement.image_sha256,
-        measurement.stage,
-        measurement.codec,
-        measurement.fidelity,
-        serde_json::to_string(&measurement.settings).unwrap_or_default(),
-        measurement.error.is_none()
-    )
 }
 
 fn write_benchmark_summary(
