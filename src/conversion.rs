@@ -250,7 +250,7 @@ fn write_conversion_state(path: &Path, state: &ConversionState) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_string_pretty(state)?)?;
+    write_new_file(&temporary, serde_json::to_string_pretty(state)?.as_bytes())?;
     fs::rename(&temporary, path)?;
     Ok(())
 }
@@ -880,8 +880,13 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
         .unwrap_or("output");
     let temporary = destination.with_file_name(format!(".{file_name}.photo-bench-tmp"));
     let result = (|| {
-        fs::copy(source, &temporary)?;
+        let metadata = fs::metadata(source)?;
+        let mut input = fs::File::open(source)?;
+        let mut output = write_new_file(&temporary, &[])?;
+        std::io::copy(&mut input, &mut output)?;
+        drop(output);
         copy_file_times(source, &temporary)?;
+        fs::set_permissions(&temporary, metadata.permissions())?;
         fs::rename(&temporary, destination)?;
         Ok(())
     })();
@@ -891,9 +896,30 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
     result
 }
 
+fn write_new_file(path: &Path, contents: &[u8]) -> Result<fs::File> {
+    use std::io::Write;
+    if symlink_metadata_or_missing(path)?.is_some() {
+        fs::remove_file(path)?;
+    }
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)?;
+    Ok(file)
+}
+
+fn symlink_metadata_or_missing(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn copy_file_times(source: &Path, destination: &Path) -> Result<()> {
     let metadata = fs::metadata(source)?;
-    let file = fs::File::options().write(true).open(destination)?;
+    let file = fs::File::options().read(true).open(destination)?;
     let times = fs::FileTimes::new()
         .set_accessed(metadata.accessed()?)
         .set_modified(metadata.modified()?);
