@@ -135,7 +135,11 @@ impl MetricWeight {
         if self.high == self.low {
             return 0.0;
         }
-        ((raw - self.low) / (self.high - self.low)).clamp(0.0, 1.0) * 100.0
+        let normalized = ((raw - self.low) / (self.high - self.low)).clamp(0.0, 1.0) * 100.0;
+        match self.direction {
+            MetricDirection::HigherIsBetter => normalized,
+            MetricDirection::LowerIsBetter => 100.0 - normalized,
+        }
     }
 }
 
@@ -531,8 +535,8 @@ mod tests {
             metric: "butteraugli".into(),
             statistic: MetricStat::Mean,
             weight: 1.0,
-            low: 2.0,
-            high: 0.0,
+            low: 0.0,
+            high: 2.0,
             direction: MetricDirection::LowerIsBetter,
         };
         assert_eq!(weight.normalize(0.0), 100.0);

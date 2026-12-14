@@ -531,7 +531,11 @@ pub fn select_benchmark_images(
         return (images.to_vec(), images.to_vec(), true);
     }
     let target_total = sampled_total.min(remaining.len());
-    let screening_target = screening_count.min(target_total);
+    let screening_target = if target_total > 1 {
+        screening_count.min(target_total - 1)
+    } else {
+        screening_count.min(target_total)
+    };
     let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
     let mut selected: Vec<InputImage> = Vec::new();
     if let Some(first) = remaining.first().cloned() {
@@ -673,6 +677,34 @@ mod tests {
                 == 1
         );
     }
+    #[test]
+    fn reduced_sample_reserves_validation_image() {
+        fn image(index: usize) -> InputImage {
+            InputImage {
+                path: PathBuf::new(),
+                relative_path: PathBuf::new(),
+                size_bytes: 1,
+                width: 1,
+                height: 1,
+                sha256: index.to_string(),
+                stats: VisualStats {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    edge_density: 0.0,
+                    colorfulness: 0.0,
+                    entropy: 0.0,
+                },
+                chroma: None,
+                has_alpha: false,
+            }
+        }
+        let images: Vec<_> = (0..60).map(image).collect();
+        let (screening, validation, exhaustive) = select_benchmark_images(&images, 50, 30, 30, 70);
+        assert!(!exhaustive);
+        assert_eq!(screening.len(), 29);
+        assert_eq!(validation.len(), 1);
+    }
+
     #[test]
     fn detects_multiple_tiff_pages() {
         let bytes = [

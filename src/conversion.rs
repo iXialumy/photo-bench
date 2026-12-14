@@ -233,6 +233,15 @@ pub fn convert_collection(
                 state
                     .previous_artifacts
                     .retain(|path| !same_file_path(path, &conversion.output));
+                if let Some(previous_entry) = state.entries.get(&key)
+                    && previous_entry.output != conversion.output
+                    && !state
+                        .previous_artifacts
+                        .iter()
+                        .any(|path| same_file_path(path, &previous_entry.output))
+                {
+                    state.previous_artifacts.push(previous_entry.output.clone());
+                }
                 state.entries.insert(
                     key.clone(),
                     ConversionStateEntry {
