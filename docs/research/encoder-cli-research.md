@@ -300,3 +300,49 @@ Additional source keys:
    - For non-sRGB sources (e.g. Adobe RGB), either attach the source ICC to the decoded PNG or convert all images, reference included, to sRGB before measuring. Otherwise the colour error is measured, not the compression error.
 3. **Use one lossless intermediate**: PNG, 16-bit where the decoded depth is >8 (`avifdec -d 16`, djxl −1), or PFM. Both metrics accept these, and convert internally to linear sRGB floats.
 4. **Alpha** is irrelevant for JPEG sources. Both tools only blend when an alpha channel is present.
+
+---
+
+## 8. Interpreting `butteraugli_main` scores (libjxl v0.13.0)
+
+### 8.1 What the two printed numbers are
+- **Line 1, the "max norm"**: `butteraugli_main` prints `distance` with `%.10f` ([JXL]/tools/butteraugli_main.cc#L114-L118). This is the **maximum** of the per-pixel difference map: `ButteraugliScoreFromDiffmap` returns the largest diffmap value ([JXL]/lib/jxl/butteraugli/butteraugli.cc#L1954-L1964).
+  - With alpha present, the comparator scores on black and on white backgrounds (§7.2).
+- **Line 2, `<p>-norm`**: `ComputeDistanceP(distmap, params, p)`, with `--pnorm` defaulting to 3 ([JXL]/tools/butteraugli_main.cc#L120-L122; [H-butteraugli]).
+  - For p = 3 it computes the mean over all pixels of d³, d⁶ and d¹², takes the 3rd, 6th and 12th roots, and averages the three: `v /= 3.0` ([JXL]/lib/extras/metrics.cc#L42-L119).
+  - It is therefore a high-order average, between the mean and the max, that still emphasises the worst regions.
+- **Official description** ([JXL]/doc/benchmarking.md#L62-L71): "`Max norm` indicates the maximum psychovisual error in the decoded image (larger is worse). `pnorm` is a similar summary of the psychovisual error, but closer to an average, giving less weight to small low-quality regions." The same document defines `QABPP = BPP × Max norm` and uses `BPP × pnorm` as "a figure of merit for the codec".
+
+### 8.2 Documented thresholds and calibration
+- **1.0 is the documented "visually lossless" point, on the max scale**:
+  - libjxl's API defines the encoder distance as the "target max butteraugli distance … 1.0 = visually lossless. Recommended range: 0.5 .. 3.0" ([JXL]/lib/include/jxl/encode.h#L1474-L1480).
+  - `cjxl -d` is described as "Target visual distance in JND units" [H-cjxl].
+- **The fuzzy class boundary is at 1.0**: `ButteraugliFuzzyClass` puts its "ok" class boundary at score 1.0, where the class equals 0.7777. Scores below 1.0 map to 0.78–2.0 ("2.0 for a perfect match, 1.0 for 'ok', 0.0 for bad"). The header says "the class boundary location is based on human raters, but the slope is arbitrary" ([JXL]/lib/jxl/butteraugli/butteraugli.h#L97-L109; [JXL]/lib/jxl/butteraugli/butteraugli.cc#L2085-L2103).
+- **`--distmap` heatmap colour boundaries**: `good = ButteraugliFuzzyInverse(1.5)` and `bad = ButteraugliFuzzyInverse(0.5)` ([JXL]/tools/butteraugli_main.cc#L125-L128). These compute to about **0.717** and **1.156** (my evaluation of the source formula). They are visualisation boundaries, not documented pass/fail gates.
+- **No numeric constants behind the comments**: the header says "diffvalue smaller than kButteraugliGood … observed as the same image … larger than kButteraugliBad … difference can be observed" ([JXL]/lib/jxl/butteraugli/butteraugli.h#L72-L77; same text in [BA-old]/butteraugli/butteraugli.h#L67-L72). Neither tree defines those constants; grep finds only the comments. The legacy README names the classes 'great', 'acceptable' and 'not acceptable' but gives no numbers, and says it was tuned "roughly corresponding to jpeg qualities 90 to 95" ([BA-old]/README.md).
+- **The p-norm has no documented threshold**. It is only described as a summary and a figure-of-merit input ([JXL]/doc/benchmarking.md#L62-L71).
+- **Viewing conditions**: scores assume `intensity_target` = 80 nits for SDR input ([JXL]/tools/butteraugli_main.cc#L103-L111). That parameter is the "Number of nits that correspond to 1.0f input values" ([JXL]/lib/jxl/butteraugli/butteraugli.h#L42-L43). Thresholds only hold for the same setting.
+- **[EXP] illustration** (227×149 `testorig.ppm`, e7; one small image, not a calibration):
+
+  | Encode | Max norm | 3-norm | SSIMULACRA2 |
+  |---|---|---|---|
+  | cjxl d0.5 | 0.525 | 0.272 | 93.85 |
+  | cjxl d1.0 | 1.000 | 0.474 | 91.20 |
+  | cjxl d1.5 | 1.327 | 0.639 | 88.35 |
+  | cjxl d2.0 | 1.629 | 0.807 | 85.79 |
+  | MozJPEG q90 | 1.034 | 0.363 | 93.55 |
+  | MozJPEG q95 | 0.643 | 0.265 | 94.99 |
+
+  cjxl's max-norm tracks `-d` closely at low distances, as the API definition implies. The 3-norm is about half the max.
+
+### 8.3 Recommended hard gate (inference from 8.1–8.2)
+- **Gate on the max-norm (line 1), not the 3-norm.**
+  - It is the only scale with documented anchors: the API's "1.0 = visually lossless" and the fuzzy-class boundary at 1.0.
+  - It is worst-case by construction, which suits a "no visible damage anywhere" gate.
+  - The 3-norm has no threshold and down-weights small bad regions (benchmarking.md), so it is better used for ranking or reporting.
+- **Conservative per-image gate**: max-norm **≤ 1.0** at the default 80-nit intensity target, with all images in the same colour space (see §7.4).
+  - For extra margin, use max ≤ 0.9: 0.92 is the score at FuzzyClass = 1.0.
+  - For a tighter target, use ≤ 0.72, the heatmap's "good" bound.
+  - These margins are judgement calls, not documented thresholds.
+- **Keep SSIMULACRA2 as the primary score** (the spec's mean ≥ 95 / P5 ≥ 92) and Butteraugli max as a veto. In the illustration above, max ≤ 1.0 was *less* strict than SSIMULACRA2 ≥ 95.
+- **Max-norm is a single-pixel extreme**, so it is sensitive to isolated outliers (inference from the `std::max` reduction). Log the 3-norm, and keep `--rawdistmap` for audits when a gate fails.
