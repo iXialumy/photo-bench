@@ -135,6 +135,27 @@ fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
 }
 
 fn tool_version(path: &Path) -> Option<String> {
+    if path
+        .file_name()
+        .is_some_and(|name| name == "ssimulacra2" || name == "butteraugli_main")
+    {
+        let bytes = fs::read(path).ok()?;
+        let digest = Sha256::digest(&bytes);
+        let fingerprint = digest
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let sibling_version = path
+            .with_file_name("cjxl")
+            .is_file()
+            .then(|| tool_version(&path.with_file_name("cjxl")))
+            .flatten();
+        return Some(match sibling_version {
+            Some(version) => format!("{version} binary-sha256:{fingerprint}"),
+            None => format!("binary-sha256:{fingerprint}"),
+        });
+    }
     let attempts: &[&[&str]] = if path.file_name().is_some_and(|name| name == "exiftool") {
         &[&["-ver"], &["--version"], &["-version"]]
     } else {
