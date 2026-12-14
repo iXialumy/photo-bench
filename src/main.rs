@@ -336,7 +336,7 @@ fn execute_benchmark(
     let profile = load_profile(paths, profile_name)?;
     let input = input.canonicalize()?;
     let inventory = scan_collection(&input)?;
-    let required_tools = benchmark_required_tools(&config.codecs.allowlist, &inventory)?;
+    let required_tools = benchmark_required_tools(&input, &config.codecs.allowlist, &inventory)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
@@ -528,6 +528,7 @@ fn checked_tools(
 }
 
 fn benchmark_required_tools(
+    input: &Path,
     codecs: &[String],
     inventory: &photo_bench::input::InputInventory,
 ) -> Result<std::collections::BTreeSet<&'static str>> {
@@ -547,13 +548,7 @@ fn benchmark_required_tools(
         required.insert(encoder_tool_name(codec));
         required.insert(decoder_tool_name(codec));
     }
-    if inventory.images.iter().any(|image| {
-        image
-            .path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
-    }) {
+    if input_has_avif(input) {
         required.insert("avifdec");
     }
     Ok(required)
