@@ -145,10 +145,10 @@ pub fn convert_collection(
         files.push(converted);
     }
     let mut copied_sidecars = Vec::new();
-    for image in &inventory.images {
+    for (index, image) in inventory.images.iter().enumerate() {
         for sidecar in image_sidecars(input_root, image, &inventory.sidecars) {
             let target =
-                reassociated_sidecar_path(input_root, output_root, image, &sidecar, winner.codec);
+                reassociated_sidecar_path(output_root, image, &sidecar, &files[index].output);
             copy_file_preserving_times(&sidecar.path, &target)?;
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
@@ -563,11 +563,10 @@ fn image_sidecars<'a>(
 }
 
 fn reassociated_sidecar_path(
-    input_root: &Path,
     output_root: &Path,
     image: &InputImage,
     sidecar: &UnsupportedFile,
-    codec: CodecKind,
+    output_image: &Path,
 ) -> PathBuf {
     let sidecar_name = sidecar
         .relative_path
@@ -579,19 +578,16 @@ fn reassociated_sidecar_path(
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy();
-    let source_name = image
-        .relative_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
     let mut output_relative = image.relative_path.clone();
     output_relative.set_file_name(if sidecar_name == format!("{stem}.xmp") {
         format!("{stem}.xmp")
     } else {
-        format!("{stem}.{}.xmp", codec_extension(codec))
+        let extension = output_image
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        format!("{stem}.{extension}.xmp")
     });
-    let source_stem = source_name.strip_suffix(".xmp").unwrap_or(&source_name);
-    let _ = (input_root, source_stem);
     output_root.join(output_relative)
 }
 
