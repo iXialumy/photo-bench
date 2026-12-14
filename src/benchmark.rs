@@ -653,7 +653,11 @@ fn statistic(values: &[f64], statistic: &MetricStat) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     match statistic {
         MetricStat::Mean => Some(values.iter().sum::<f64>() / values.len() as f64),
-        MetricStat::Median => percentile(&values, 50),
+        MetricStat::Median if values.len() % 2 == 1 => values.get(values.len() / 2).copied(),
+        MetricStat::Median => {
+            let upper = values.len() / 2;
+            Some((values[upper - 1] + values[upper]) / 2.0)
+        }
         MetricStat::Percentile(percent) => percentile(&values, *percent),
         MetricStat::Min => values.first().copied(),
         MetricStat::Max => values.last().copied(),
@@ -928,6 +932,11 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(statistic(&[1.0, 2.0, 3.0], &MetricStat::Max), Some(3.0));
+    }
+
+    #[test]
+    fn median_averages_even_middle_values() {
+        assert_eq!(statistic(&[1.0, 4.0], &MetricStat::Median), Some(2.5));
     }
 
     #[test]
