@@ -28,6 +28,8 @@ struct ConversionState {
     settings: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     remove_gps: bool,
+    #[serde(default)]
+    size_reduction_json: String,
     entries: BTreeMap<String, ConversionStateEntry>,
 }
 
@@ -111,6 +113,7 @@ pub fn convert_collection(
     }
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
+    let size_reduction_json = serde_json::to_string(&profile.size_reduction)?;
     let state_path = output_root.join(".photo-bench-conversion-state.json");
     let stored_state = load_conversion_state(&state_path);
     check_existing_output_ownership(
@@ -125,12 +128,14 @@ pub fn convert_collection(
                 && state.fidelity == winner.fidelity.to_string()
                 && state.settings == winner.settings
                 && state.remove_gps == options.remove_gps
+                && state.size_reduction_json == size_reduction_json
         })
         .unwrap_or_else(|| ConversionState {
             codec: winner.codec.to_string(),
             fidelity: winner.fidelity.to_string(),
             settings: winner.settings.clone(),
             remove_gps: options.remove_gps,
+            size_reduction_json,
             entries: BTreeMap::new(),
         });
     for image in &inventory.images {
