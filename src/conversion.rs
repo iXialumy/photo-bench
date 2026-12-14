@@ -37,6 +37,8 @@ struct ConversionState {
     copied_sidecars: Vec<PathBuf>,
     #[serde(default)]
     copied_unsupported: Vec<PathBuf>,
+    #[serde(default)]
+    previous_artifacts: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,16 +145,21 @@ pub fn convert_collection(
         codec_extension(seed.codec),
         stored_state.as_ref(),
     )?;
-    let mut state = stored_state
-        .filter(|state| {
-            state.codec == winner.codec.to_string()
-                && state.fidelity == winner.fidelity.to_string()
-                && state.settings == winner.settings
-                && state.remove_gps == options.remove_gps
-                && state.size_reduction_json == size_reduction_json
-                && state.encoder_version == encoder_version
-        })
-        .unwrap_or_else(|| ConversionState {
+    let matches_current = stored_state.as_ref().is_some_and(|state| {
+        state.codec == winner.codec.to_string()
+            && state.fidelity == winner.fidelity.to_string()
+            && state.settings == winner.settings
+            && state.remove_gps == options.remove_gps
+            && state.size_reduction_json == size_reduction_json
+            && state.encoder_version == encoder_version
+    });
+    let mut state = if matches_current {
+        match stored_state {
+            Some(state) => state,
+            None => unreachable!(),
+        }
+    } else {
+        ConversionState {
             codec: winner.codec.to_string(),
             fidelity: winner.fidelity.to_string(),
             settings: winner.settings.clone(),
@@ -162,7 +169,12 @@ pub fn convert_collection(
             entries: BTreeMap::new(),
             copied_sidecars: Vec::new(),
             copied_unsupported: Vec::new(),
-        });
+            previous_artifacts: previous_state
+                .as_ref()
+                .map(state_artifact_paths)
+                .unwrap_or_default(),
+        }
+    };
     for image in &inventory.images {
         let key = image.relative_path.to_string_lossy().to_string();
         if let Some(entry) = state.entries.get(&key)
@@ -187,6 +199,9 @@ pub fn convert_collection(
         } else {
             let key = key.clone();
             let mut record = |conversion: &FileConversion, output_sha256: &str| {
+                state
+                    .previous_artifacts
+                    .retain(|path| !same_file_path(path, &conversion.output));
                 state.entries.insert(
                     key.clone(),
                     ConversionStateEntry {
@@ -241,6 +256,9 @@ pub fn convert_collection(
             }
             copy_file_preserving_times(&staging, &target)?;
             let _ = fs::remove_file(&staging);
+            state
+                .previous_artifacts
+                .retain(|path| !same_file_path(path, &target));
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
         }
@@ -254,6 +272,9 @@ pub fn convert_collection(
             state.copied_unsupported.push(target.clone());
             write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&file.path, &target)?;
+            state
+                .previous_artifacts
+                .retain(|path| !same_file_path(path, &target));
             copied_unsupported.push(target.clone());
             expected_outputs.push(target);
         } else {
@@ -261,6 +282,8 @@ pub fn convert_collection(
         }
     }
     remove_stale_state_artifacts(output_root, previous_state.as_ref(), &expected_outputs)?;
+    state.previous_artifacts.clear();
+    write_conversion_state(&state_path, &state)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
     let source_hashes_stable = inventory
         .images
@@ -280,6 +303,17 @@ pub fn convert_collection(
     })
 }
 
+fn state_artifact_paths(state: &ConversionState) -> Vec<PathBuf> {
+    state
+        .entries
+        .values()
+        .map(|entry| entry.output.clone())
+        .chain(state.copied_sidecars.iter().cloned())
+        .chain(state.copied_unsupported.iter().cloned())
+        .chain(state.previous_artifacts.iter().cloned())
+        .collect()
+}
+
 fn remove_stale_state_artifacts(
     output_root: &Path,
     state: Option<&ConversionState>,
@@ -293,12 +327,7 @@ fn remove_stale_state_artifacts(
         .iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-    let artifacts = state
-        .entries
-        .values()
-        .map(|entry| &entry.output)
-        .chain(state.copied_sidecars.iter())
-        .chain(state.copied_unsupported.iter());
+    let artifacts = state_artifact_paths(state);
     for artifact in artifacts {
         if !artifact.is_file() {
             continue;
@@ -769,6 +798,7 @@ fn check_existing_output_ownership(
                 .map(|entry| entry.output.as_path())
                 .chain(state.copied_sidecars.iter().map(PathBuf::as_path))
                 .chain(state.copied_unsupported.iter().map(PathBuf::as_path))
+                .chain(state.previous_artifacts.iter().map(PathBuf::as_path))
                 .collect()
         })
         .unwrap_or_default();
