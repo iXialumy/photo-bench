@@ -687,14 +687,18 @@ fn convert_one(
         output_size = converted_size;
     }
     let verification = verify_output(image, &staged_output, seed.codec, tools)?;
-    let mut metadata_warnings = metadata_warnings(
-        &image.path,
-        &staged_output,
-        (mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif) || use_original,
-        seed.codec,
-        tools,
-        options.remove_gps,
-    )?;
+    let mut metadata_warnings = if use_original {
+        Vec::new()
+    } else {
+        metadata_warnings(
+            &image.path,
+            &staged_output,
+            mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif,
+            seed.codec,
+            tools,
+            options.remove_gps,
+        )?
+    };
     metadata_warnings.extend(copy_warnings);
     let interpretation_warnings: Vec<_> = metadata_warnings
         .iter()
