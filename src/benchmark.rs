@@ -282,11 +282,9 @@ fn prepare_references(
         let output = workdir
             .join("references")
             .join(format!("{}.png", image.sha256));
-        if !output.exists() {
-            write_canonical_png(&image.path, &output).with_context(|| {
-                format!("creating canonical reference for {}", image.path.display())
-            })?;
-        }
+        write_canonical_png(&image.path, &output).with_context(|| {
+            format!("creating canonical reference for {}", image.path.display())
+        })?;
         references.insert(image.sha256.clone(), output);
     }
     Ok(references)

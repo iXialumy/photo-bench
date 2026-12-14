@@ -338,6 +338,21 @@ pub fn convert_collection(
     }
     remove_stale_state_artifacts(output_root, previous_state.as_ref(), &expected_outputs)?;
     state.previous_artifacts.clear();
+    state.entries.retain(|_, entry| {
+        expected_outputs
+            .iter()
+            .any(|expected| same_file_path(expected, &entry.output))
+    });
+    state.copied_sidecars.retain(|path| {
+        expected_outputs
+            .iter()
+            .any(|expected| same_file_path(expected, path))
+    });
+    state.copied_unsupported.retain(|path| {
+        expected_outputs
+            .iter()
+            .any(|expected| same_file_path(expected, path))
+    });
     write_conversion_state(&state_path, &state)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
     let source_hashes_stable = inventory
@@ -1213,12 +1228,8 @@ fn unique_temporary_path(destination: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let file_name = destination
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
     destination.with_file_name(format!(
-        ".{file_name}.photo-bench-{}-{nanos}-{}.tmp",
+        ".photo-bench-{}-{nanos}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
