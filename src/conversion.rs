@@ -755,14 +755,14 @@ fn check_unsupported_copy_collisions(
 }
 
 fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<()> {
-    let mut names: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut names: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for image in images {
         let mut relative = image.relative_path.clone();
         // The extension is replaced later. Reserve the stem because fallback copies may preserve
         // the original extension, and both artifacts must not collide with another conversion.
         relative.set_extension("");
         names
-            .entry(relative)
+            .entry(relative.to_string_lossy().to_lowercase())
             .or_default()
             .push(image.relative_path.clone());
     }
