@@ -35,7 +35,16 @@ impl ToolPaths {
 }
 
 pub fn private_temp_dir() -> Result<PathBuf> {
-    let directory = std::env::temp_dir().join(format!("photo-bench-{}", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let directory = std::env::temp_dir().join(format!(
+        "photo-bench-{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     fs::create_dir_all(&directory)?;
     #[cfg(unix)]
     {
