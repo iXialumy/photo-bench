@@ -112,6 +112,23 @@ pub fn convert_collection(
     {
         bail!("MozJPEG cannot preserve alpha transparency in this input collection");
     }
+    if winner
+        .settings
+        .get("lossless_jpeg")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && inventory.images.iter().any(|image| {
+            !image
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+                })
+        })
+    {
+        bail!("lossless JPEG XL transcoding requires a JPEG-only input collection");
+    }
     let unmatched_sidecars = unmatched_sidecars(&inventory.images, &inventory.sidecars);
     let unsupported_outputs: Vec<_> = inventory
         .unsupported
