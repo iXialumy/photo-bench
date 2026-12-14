@@ -737,7 +737,30 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
+fn file_has_location_metadata(source: &Path, tools: &ToolPaths) -> Result<bool> {
+    let result = Command::new(tools.get("exiftool")?)
+        .arg("-s3")
+        .arg("-gps*")
+        .arg("-location*gps*")
+        .arg(source)
+        .output()
+        .context("running exiftool")?;
+    if !result.status.success() {
+        bail!(
+            "GPS metadata inspection failed for {}: {}{}",
+            source.display(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(!String::from_utf8_lossy(&result.stdout).trim().is_empty())
+}
+
 fn copy_redacted_file(source: &Path, destination: &Path, tools: &ToolPaths) -> Result<()> {
+    if !file_has_location_metadata(source, tools)? {
+        fs::copy(source, destination)?;
+        return Ok(());
+    }
     let result = Command::new(tools.get("exiftool")?)
         .arg("-o")
         .arg(destination)
