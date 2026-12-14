@@ -25,5 +25,13 @@ The boundary that runs one quality metric, normalizes its output, and records th
 _Avoid_: metric wrapper, scorer
 
 **Quality profile**:
-A named set of enabled metrics and thresholds used to accept or reject codec configurations.
+A named set of metric constraints, boolean composition, and optional weighted scoring used to accept, reject, or rank codec configurations.
 _Avoid_: preset, quality setting
+
+**Metric constraint**:
+A comparison between one metric statistic and a configured threshold inside a **Quality profile**.
+_Avoid_: gate, rule
+
+**Quality score**:
+A weighted numeric score derived from enabled metrics inside a **Quality profile**.
+_Avoid_: weighted average
