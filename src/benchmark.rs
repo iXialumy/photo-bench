@@ -123,51 +123,7 @@ pub fn run_benchmark(
     let references = prepare_references(&screening, &validation, workdir)?;
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
-    let full_chroma_required = profile.fidelity.iter().any(|requirement| {
-        requirement.dimension == "chroma"
-            && requirement.class == "full-chroma"
-            && requirement.strength == RequirementStrength::Required
-    });
-    if !full_chroma_required
-        && inventory
-            .images
-            .iter()
-            .all(|image| image.chroma.as_deref() == Some("4:2:0"))
-    {
-        seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
-    }
-    if seeds.iter().any(|seed| seed.codec == CodecKind::Jxl)
-        && inventory.images.iter().all(|image| {
-            image
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
-                })
-        })
-    {
-        seeds.push(crate::codec::jpeg_xl_lossless_seed());
-    }
-
-    if inventory.images.iter().any(|image| image.has_alpha) {
-        seeds.retain(|seed| seed.codec != CodecKind::MozJpeg);
-    }
-    if inventory
-        .images
-        .iter()
-        .any(|image| image.width > 16_383 || image.height > 16_383)
-    {
-        seeds.retain(|seed| seed.codec != CodecKind::WebP);
-    }
-
-    seeds.retain(|seed| {
-        fidelity_allowed(profile, seed.codec, seed.fidelity, &seed.settings.values)
-            || profile
-                .fidelity
-                .iter()
-                .all(|requirement| requirement.strength != RequirementStrength::Required)
-    });
+    let seeds = input_eligible_seeds(seeds, &inventory, profile);
 
     let mut measurements = evaluate_seeds(
         &seeds,
@@ -579,7 +535,53 @@ fn evaluate_group(
     }
 }
 
-pub fn fidelity_allowed(
+pub fn input_eligible_seeds(
+    mut seeds: Vec<EncoderSeed>,
+    inventory: &InputInventory,
+    profile: &QualityProfile,
+) -> Vec<EncoderSeed> {
+    let full_chroma_required = profile.fidelity.iter().any(|requirement| {
+        requirement.dimension == "chroma"
+            && requirement.class == "full-chroma"
+            && requirement.strength == RequirementStrength::Required
+    });
+    if !full_chroma_required
+        && inventory
+            .images
+            .iter()
+            .all(|image| image.chroma.as_deref() == Some("4:2:0"))
+    {
+        seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
+    }
+    if seeds.iter().any(|seed| seed.codec == CodecKind::Jxl)
+        && inventory.images.iter().all(|image| {
+            image
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+                })
+        })
+    {
+        seeds.push(crate::codec::jpeg_xl_lossless_seed());
+    }
+    if inventory.images.iter().any(|image| image.has_alpha) {
+        seeds.retain(|seed| seed.codec != CodecKind::MozJpeg);
+    }
+    if inventory
+        .images
+        .iter()
+        .any(|image| image.width > 16_383 || image.height > 16_383)
+    {
+        seeds.retain(|seed| seed.codec != CodecKind::WebP);
+    }
+    seeds
+        .retain(|seed| fidelity_allowed(profile, seed.codec, seed.fidelity, &seed.settings.values));
+    seeds
+}
+
+fn fidelity_allowed(
     profile: &QualityProfile,
     codec: CodecKind,
     fidelity: FidelityClass,
