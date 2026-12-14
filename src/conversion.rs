@@ -761,7 +761,7 @@ fn check_existing_output_ownership(
     codec_extension: &str,
     state: Option<&ConversionState>,
 ) -> Result<()> {
-    let owned: std::collections::HashSet<&Path> = state
+    let owned: Vec<&Path> = state
         .map(|state| {
             state
                 .entries
@@ -811,7 +811,9 @@ fn check_existing_output_ownership(
     targets.dedup();
     let collisions: Vec<_> = targets
         .into_iter()
-        .filter(|target| target.is_file() && !owned.contains(target.as_path()))
+        .filter(|target| {
+            target.is_file() && !owned.iter().any(|owned| same_file_path(target, owned))
+        })
         .map(|target| target.display().to_string())
         .collect();
     if !collisions.is_empty() {
@@ -821,6 +823,13 @@ fn check_existing_output_ownership(
         );
     }
     Ok(())
+}
+
+fn same_file_path(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn check_unsupported_copy_collisions(
