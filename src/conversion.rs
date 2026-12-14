@@ -31,6 +31,10 @@ struct ConversionState {
     #[serde(default)]
     size_reduction_json: String,
     entries: BTreeMap<String, ConversionStateEntry>,
+    #[serde(default)]
+    copied_sidecars: Vec<PathBuf>,
+    #[serde(default)]
+    copied_unsupported: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +123,9 @@ pub fn convert_collection(
     check_existing_output_ownership(
         output_root,
         &inventory.images,
+        &inventory.sidecars,
+        &inventory.unsupported,
+        options.copy_unsupported,
         codec_extension(seed.codec),
         stored_state.as_ref(),
     )?;
@@ -137,6 +144,8 @@ pub fn convert_collection(
             remove_gps: options.remove_gps,
             size_reduction_json,
             entries: BTreeMap::new(),
+            copied_sidecars: Vec::new(),
+            copied_unsupported: Vec::new(),
         });
     for image in &inventory.images {
         let key = image.relative_path.to_string_lossy().to_string();
@@ -184,6 +193,8 @@ pub fn convert_collection(
                 copy_file_times(&sidecar.path, &target)?;
             }
             copied_sidecars.push(target.clone());
+            state.copied_sidecars.push(target.clone());
+            write_conversion_state(&state_path, &state)?;
             expected_outputs.push(target);
         }
     }
@@ -195,6 +206,8 @@ pub fn convert_collection(
             ensure_output_parent(output_root, &target)?;
             copy_file_preserving_times(&file.path, &target)?;
             copied_unsupported.push(target.clone());
+            state.copied_unsupported.push(target.clone());
+            write_conversion_state(&state_path, &state)?;
             expected_outputs.push(target);
         } else {
             skipped_unsupported.push(file.relative_path);
@@ -641,6 +654,9 @@ fn codec_extension(codec: CodecKind) -> &'static str {
 fn check_existing_output_ownership(
     output_root: &Path,
     images: &[InputImage],
+    sidecars: &[UnsupportedFile],
+    unsupported: &[UnsupportedFile],
+    copy_unsupported: bool,
     codec_extension: &str,
     state: Option<&ConversionState>,
 ) -> Result<()> {
@@ -650,10 +666,12 @@ fn check_existing_output_ownership(
                 .entries
                 .values()
                 .map(|entry| entry.output.as_path())
+                .chain(state.copied_sidecars.iter().map(PathBuf::as_path))
+                .chain(state.copied_unsupported.iter().map(PathBuf::as_path))
                 .collect()
         })
         .unwrap_or_default();
-    let mut collisions = Vec::new();
+    let mut targets = Vec::new();
     for image in images {
         let mut relative = image.relative_path.clone();
         relative.set_extension(codec_extension);
@@ -664,14 +682,37 @@ fn check_existing_output_ownership(
             .and_then(|extension| extension.to_str())
             .unwrap_or(codec_extension);
         let fallback = converted.with_extension(source_extension);
-        for target in [converted, fallback] {
-            if target.is_file() && !owned.contains(target.as_path()) {
-                collisions.push(target.display().to_string());
-            }
+        targets.push(converted.clone());
+        targets.push(fallback.clone());
+        for sidecar in image_sidecars(image, sidecars) {
+            targets.push(reassociated_sidecar_path(
+                output_root,
+                image,
+                sidecar,
+                &converted,
+            ));
+            targets.push(reassociated_sidecar_path(
+                output_root,
+                image,
+                sidecar,
+                &fallback,
+            ));
         }
     }
-    collisions.sort();
-    collisions.dedup();
+    if copy_unsupported {
+        targets.extend(
+            unsupported
+                .iter()
+                .map(|file| output_root.join(&file.relative_path)),
+        );
+    }
+    targets.sort();
+    targets.dedup();
+    let collisions: Vec<_> = targets
+        .into_iter()
+        .filter(|target| target.is_file() && !owned.contains(target.as_path()))
+        .map(|target| target.display().to_string())
+        .collect();
     if !collisions.is_empty() {
         bail!(
             "output files already exist and are not recorded conversion artifacts: {}",
@@ -822,8 +863,21 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source, destination)?;
-    copy_file_times(source, destination)
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("output");
+    let temporary = destination.with_file_name(format!(".{file_name}.photo-bench-tmp"));
+    let result = (|| {
+        fs::copy(source, &temporary)?;
+        copy_file_times(source, &temporary)?;
+        fs::rename(&temporary, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn copy_file_times(source: &Path, destination: &Path) -> Result<()> {
