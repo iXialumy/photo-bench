@@ -334,7 +334,9 @@ fn execute_benchmark(
     }
     let profile_name = profile_name.unwrap_or(&config.general.default_profile);
     let profile = load_profile(paths, profile_name)?;
-    let required_tools = benchmark_required_tools(input, &config.codecs.allowlist)?;
+    let input = input.canonicalize()?;
+    let inventory = scan_collection(&input)?;
+    let required_tools = benchmark_required_tools(&config.codecs.allowlist, &inventory)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
@@ -351,9 +353,9 @@ fn execute_benchmark(
         );
     }
     let database = BenchmarkDatabase::open(&database_path)?;
-    let cached = database.load_reusable_measurements(input, workdir, &tool_versions_json)?;
+    let cached = database.load_reusable_measurements(&input, workdir, &tool_versions_json)?;
     let run_id = database.insert_run(
-        input,
+        &input,
         workdir,
         &profile.name,
         &serde_json::to_string(&profile)?,
@@ -374,8 +376,9 @@ fn execute_benchmark(
         }
     };
     let outcome = run_benchmark(
-        input,
+        &input,
         workdir,
+        inventory,
         &config,
         &profile,
         &tools,
@@ -523,16 +526,32 @@ fn checked_tools(
 }
 
 fn benchmark_required_tools(
-    input: &Path,
     codecs: &[String],
+    inventory: &photo_bench::input::InputInventory,
 ) -> Result<std::collections::BTreeSet<&'static str>> {
     let mut required = std::collections::BTreeSet::from(["ssimulacra2", "butteraugli_main"]);
+    let has_alpha = inventory.images.iter().any(|image| image.has_alpha);
+    let oversized_for_webp = inventory
+        .images
+        .iter()
+        .any(|image| image.width > 16_383 || image.height > 16_383);
     for codec in codecs {
         let codec = codec.parse::<photo_bench::codec::CodecKind>()?;
+        if (has_alpha && codec == photo_bench::codec::CodecKind::MozJpeg)
+            || (oversized_for_webp && codec == photo_bench::codec::CodecKind::WebP)
+        {
+            continue;
+        }
         required.insert(encoder_tool_name(codec));
         required.insert(decoder_tool_name(codec));
     }
-    if input_has_avif(input) {
+    if inventory.images.iter().any(|image| {
+        image
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+    }) {
         required.insert("avifdec");
     }
     Ok(required)

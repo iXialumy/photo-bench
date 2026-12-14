@@ -1,6 +1,6 @@
 use crate::codec::{CodecKind, EncoderSeed, FidelityClass};
 use crate::config::AppConfig;
-use crate::input::{InputImage, scan_collection, select_benchmark_images, write_canonical_png};
+use crate::input::{InputImage, InputInventory, select_benchmark_images, write_canonical_png};
 use crate::metrics::measure;
 use crate::pipeline::{
     ToolPaths, decode_for_metric, encode_image, encoder_input_mode, prepare_intermediate,
@@ -73,9 +73,11 @@ pub struct BenchmarkOutcome {
 
 pub type MeasurementSink<'a> = dyn Fn(&VariantMeasurement) + Send + Sync + 'a;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_benchmark(
     input_root: &Path,
     workdir: &Path,
+    inventory: InputInventory,
     config: &AppConfig,
     profile: &QualityProfile,
     tools: &ToolPaths,
@@ -84,7 +86,7 @@ pub fn run_benchmark(
 ) -> Result<BenchmarkOutcome> {
     fs::create_dir_all(workdir)?;
     let input_root = input_root.canonicalize()?;
-    let mut inventory = scan_collection(&input_root)?;
+    let mut inventory = inventory;
     let workdir_canonical = workdir.canonicalize()?;
     if input_root.starts_with(&workdir_canonical) {
         bail!(
