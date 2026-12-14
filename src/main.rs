@@ -29,8 +29,8 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     codecs: Vec<String>,
     /// Quality profile for the guided workflow
-    #[arg(long, default_value = "default")]
-    profile: String,
+    #[arg(long)]
+    profile: Option<String>,
     /// Copy unsupported files in the guided workflow
     #[arg(long)]
     copy_unsupported: bool,
@@ -63,8 +63,8 @@ enum Commands {
         input: PathBuf,
         /// Working directory for references, state, and measurements
         workdir: PathBuf,
-        #[arg(long, default_value = "default")]
-        profile: String,
+        #[arg(long)]
+        profile: Option<String>,
         /// Acceptable codecs, comma-separated
         #[arg(long, value_delimiter = ',')]
         codecs: Vec<String>,
@@ -82,8 +82,8 @@ enum Commands {
         /// Codec settings as a JSON object when no benchmark summary is used
         #[arg(long)]
         settings: Option<String>,
-        #[arg(long, default_value = "default")]
-        profile: String,
+        #[arg(long)]
+        profile: Option<String>,
         /// Copy unsupported files instead of skipping and reporting them
         #[arg(long)]
         copy_unsupported: bool,
@@ -152,7 +152,7 @@ fn run() -> Result<()> {
             profile,
             codecs,
         }) => {
-            let outcome = execute_benchmark(&paths, &input, &workdir, &profile, codecs)?;
+            let outcome = execute_benchmark(&paths, &input, &workdir, profile.as_deref(), codecs)?;
             print_benchmark_outcome(&outcome);
             Ok(())
         }
@@ -174,7 +174,7 @@ fn run() -> Result<()> {
             benchmark,
             codec,
             settings,
-            &profile,
+            profile.as_deref(),
             copy_unsupported,
             allow_tool_version_drift,
             strict_metadata,
@@ -187,7 +187,7 @@ fn run() -> Result<()> {
             cli.output,
             cli.auto,
             cli.codecs,
-            &cli.profile,
+            cli.profile.as_deref(),
             cli.copy_unsupported,
             cli.strict_metadata,
             cli.remove_gps,
@@ -324,13 +324,14 @@ fn execute_benchmark(
     paths: &AppPaths,
     input: &Path,
     workdir: &Path,
-    profile_name: &str,
+    profile_name: Option<&str>,
     codecs: Vec<String>,
 ) -> Result<BenchmarkOutcome> {
     let mut config = AppConfig::load(paths)?;
     if !codecs.is_empty() {
         config.codecs.allowlist = codecs;
     }
+    let profile_name = profile_name.unwrap_or(&config.general.default_profile);
     let profile = load_profile(paths, profile_name)?;
     let required_tools = benchmark_required_tools(input, &config.codecs.allowlist)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
@@ -638,13 +639,14 @@ fn convert_with_winner(
     input: &Path,
     output: &Path,
     winner: &AggregateEvaluation,
-    profile_name: &str,
+    profile_name: Option<&str>,
     copy_unsupported: bool,
     strict_metadata: bool,
     remove_gps: bool,
 ) -> Result<()> {
-    let profile = load_profile(paths, profile_name)?;
     let config = AppConfig::load(paths)?;
+    let profile_name = profile_name.unwrap_or(&config.general.default_profile);
+    let profile = load_profile(paths, profile_name)?;
     let encoder = encoder_tool_name(winner.codec);
     let required_tools = conversion_required_tools(input, winner.codec);
     let tools = checked_tools(paths, &required_tools)?;
@@ -700,7 +702,7 @@ fn run_convert_command(
     benchmark: Option<PathBuf>,
     codec: Option<String>,
     settings: Option<String>,
-    profile_name: &str,
+    profile_name: Option<&str>,
     copy_unsupported: bool,
     allow_tool_version_drift: bool,
     strict_metadata: bool,
@@ -734,7 +736,7 @@ fn guided_workflow(
     output: Option<PathBuf>,
     auto: bool,
     mut codecs: Vec<String>,
-    profile: &str,
+    profile: Option<&str>,
     copy_unsupported: bool,
     strict_metadata: bool,
     remove_gps: bool,
