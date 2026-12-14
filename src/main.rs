@@ -338,7 +338,19 @@ fn execute_benchmark(
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
-    let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
+    fs::create_dir_all(workdir)?;
+    let workdir = &workdir.canonicalize()?;
+    let database_path = workdir.join("photo-bench.sqlite3");
+    if fs::symlink_metadata(&database_path)
+        .ok()
+        .is_some_and(|metadata| metadata.file_type().is_symlink())
+    {
+        bail!(
+            "benchmark database path is a symlink: {}",
+            database_path.display()
+        );
+    }
+    let database = BenchmarkDatabase::open(&database_path)?;
     let cached = database.load_reusable_measurements(input, workdir, &tool_versions_json)?;
     let run_id = database.insert_run(
         input,
