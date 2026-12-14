@@ -1,5 +1,5 @@
 use crate::benchmark::{Stage, VariantMeasurement};
-use crate::codec::FidelityClass;
+use crate::codec::{CodecKind, FidelityClass};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -120,17 +120,13 @@ impl BenchmarkDatabase {
         let mut statement = self.connection.prepare(
             "SELECT m.image_sha256, m.image_path, m.stage, m.codec, m.fidelity, m.settings_json,
                     m.approximation, m.encode_ms, m.output_size, m.ssimulacra2, m.butteraugli_max,
-                    m.butteraugli_pnorm, m.error
+                    m.butteraugli_pnorm, m.error, r.tool_versions_json
              FROM measurements m
              JOIN runs r ON r.id = m.run_id
-             WHERE r.input_root = ?1 AND r.workdir = ?2 AND r.tool_versions_json = ?3",
+             WHERE r.input_root = ?1 AND r.workdir = ?2",
         )?;
         let rows = statement.query_map(
-            params![
-                input_root.to_string_lossy(),
-                workdir.to_string_lossy(),
-                tool_versions_json
-            ],
+            params![input_root.to_string_lossy(), workdir.to_string_lossy()],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -146,6 +142,7 @@ impl BenchmarkDatabase {
                     row.get::<_, Option<f64>>(10)?,
                     row.get::<_, Option<f64>>(11)?,
                     row.get::<_, Option<String>>(12)?,
+                    row.get::<_, String>(13)?,
                 ))
             },
         )?;
@@ -165,12 +162,23 @@ impl BenchmarkDatabase {
                 butteraugli_max,
                 butteraugli_pnorm,
                 error,
+                stored_tool_versions_json,
             ) = row?;
+            let codec_kind: CodecKind = codec.parse()?;
+            let image_path = PathBuf::from(image_path);
+            if !tool_versions_compatible(
+                &stored_tool_versions_json,
+                tool_versions_json,
+                codec_kind,
+                &image_path,
+            ) {
+                continue;
+            }
             measurements.push(VariantMeasurement {
                 image_sha256,
-                image_path: PathBuf::from(image_path),
+                image_path,
                 stage: parse_stage(&stage)?,
-                codec: codec.parse()?,
+                codec: codec_kind,
                 fidelity: parse_fidelity(&fidelity)?,
                 settings: serde_json::from_str::<BTreeMap<String, Value>>(&settings_json)?,
                 approximation: approximation != 0,
@@ -205,6 +213,41 @@ fn ensure_column(
     Ok(())
 }
 
+fn tool_versions_compatible(
+    stored_json: &str,
+    current_json: &str,
+    codec: CodecKind,
+    image_path: &Path,
+) -> bool {
+    let Ok(stored) = serde_json::from_str::<BTreeMap<String, String>>(stored_json) else {
+        return false;
+    };
+    let Ok(current) = serde_json::from_str::<BTreeMap<String, String>>(current_json) else {
+        return false;
+    };
+    let (encoder, decoder) = match codec {
+        CodecKind::Jxl => ("cjxl", "djxl"),
+        CodecKind::Avif => ("avifenc", "avifdec"),
+        CodecKind::WebP => ("cwebp", "dwebp"),
+        CodecKind::MozJpeg => ("cjpeg", "djpeg"),
+    };
+    let mut relevant = vec!["ssimulacra2", "butteraugli_main", encoder, decoder];
+    if image_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+    {
+        relevant.push("avifdec");
+    }
+    relevant.into_iter().all(|tool| {
+        matches!(
+            (stored.get(tool), current.get(tool)),
+            (Some(stored_version), Some(current_version))
+                if stored_version == current_version
+        )
+    })
+}
+
 fn finite_option(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
@@ -230,5 +273,42 @@ fn parse_fidelity(value: &str) -> Result<FidelityClass> {
         "quarter-chroma" => Ok(FidelityClass::QuarterChroma),
         "source-exact" => Ok(FidelityClass::SourceExact),
         other => bail!("unknown fidelity `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusable_measurements_ignore_unrelated_tool_changes() {
+        let stored = serde_json::json!({
+            "ssimulacra2": "a",
+            "butteraugli_main": "b",
+            "cwebp": "c",
+            "dwebp": "d",
+            "cjxl": "old"
+        })
+        .to_string();
+        let current = serde_json::json!({
+            "ssimulacra2": "a",
+            "butteraugli_main": "b",
+            "cwebp": "c",
+            "dwebp": "d"
+        })
+        .to_string();
+        assert!(tool_versions_compatible(
+            &stored,
+            &current,
+            CodecKind::WebP,
+            Path::new("photo.jpg")
+        ));
+        let changed = current.replace("\"d\"", "\"changed\"");
+        assert!(!tool_versions_compatible(
+            &stored,
+            &changed,
+            CodecKind::WebP,
+            Path::new("photo.jpg")
+        ));
     }
 }
