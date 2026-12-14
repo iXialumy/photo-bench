@@ -143,7 +143,7 @@ pub fn run_benchmark(
     }
 
     seeds.retain(|seed| {
-        fidelity_allowed(profile, seed.fidelity)
+        fidelity_allowed(profile, seed.codec, seed.fidelity, &seed.settings.values)
             || profile
                 .fidelity
                 .iter()
@@ -528,7 +528,7 @@ fn evaluate_group(
             constraint.op.compare(value, constraint.value),
         );
     }
-    let passes = fidelity_allowed(profile, fidelity)
+    let passes = fidelity_allowed(profile, codec, fidelity, &group[0].settings)
         && !successful.is_empty()
         && group.iter().all(|measurement| measurement.error.is_none())
         && profile.gate.evaluate(&outcomes).unwrap_or(false);
@@ -582,22 +582,63 @@ fn evaluate_group(
     }
 }
 
-fn fidelity_allowed(profile: &QualityProfile, fidelity: FidelityClass) -> bool {
+fn fidelity_allowed(
+    profile: &QualityProfile,
+    codec: CodecKind,
+    fidelity: FidelityClass,
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> bool {
     profile
         .fidelity
         .iter()
-        .filter(|requirement| {
-            requirement.dimension == "chroma"
-                && requirement.strength == RequirementStrength::Required
-        })
-        .all(|requirement| {
-            matches!(
+        .filter(|requirement| requirement.strength == RequirementStrength::Required)
+        .all(|requirement| match requirement.dimension.as_str() {
+            "chroma" => matches!(
                 (requirement.class.as_str(), fidelity),
                 ("full-chroma", FidelityClass::FullChroma)
                     | ("quarter-chroma", FidelityClass::QuarterChroma)
                     | ("source-exact", FidelityClass::SourceExact)
-            )
+            ),
+            "bit_depth" | "bit-depth" | "bitdepth" => {
+                let Some(required) = parse_bit_depth(&requirement.class) else {
+                    return false;
+                };
+                seed_bit_depth(codec, settings) >= required
+            }
+            _ => false,
         })
+}
+
+fn parse_bit_depth(class: &str) -> Option<u32> {
+    let digits: String = class
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect();
+    if digits.is_empty() || digits.len() == class.len() {
+        class.parse().ok()
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn seed_bit_depth(codec: CodecKind, settings: &BTreeMap<String, serde_json::Value>) -> u32 {
+    match codec {
+        CodecKind::Avif => settings
+            .get("depth")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|depth| depth.parse().ok())
+            .unwrap_or(8),
+        CodecKind::Jxl
+            if settings
+                .get("lossless_jpeg")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true) =>
+        {
+            8
+        }
+        CodecKind::Jxl => 16,
+        CodecKind::WebP | CodecKind::MozJpeg => 8,
+    }
 }
 
 fn statistic(values: &[f64], statistic: &MetricStat) -> Option<f64> {
@@ -887,6 +928,30 @@ mod tests {
             Some(2.0)
         );
         assert_eq!(statistic(&[1.0, 2.0, 3.0], &MetricStat::Max), Some(3.0));
+    }
+
+    #[test]
+    fn required_bit_depth_filters_codec_capabilities() {
+        let profile = crate::profile::QualityProfile::parse(
+            r##"profile "bits" {
+  fidelity "bit_depth" class="10-bit" requirement="required"
+}"##,
+        )
+        .unwrap();
+        let avif = BTreeMap::from([("depth".into(), Value::from("10"))]);
+        let webp = BTreeMap::new();
+        assert!(fidelity_allowed(
+            &profile,
+            CodecKind::Avif,
+            FidelityClass::FullChroma,
+            &avif
+        ));
+        assert!(!fidelity_allowed(
+            &profile,
+            CodecKind::WebP,
+            FidelityClass::QuarterChroma,
+            &webp
+        ));
     }
 
     #[test]
