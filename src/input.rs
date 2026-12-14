@@ -658,10 +658,14 @@ pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u3
     }
     let temporary = unique_temporary_path(destination);
     let write_result: Result<()> = (|| {
-        let file = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temporary)?;
         let mut encoder = image::codecs::png::PngEncoder::new(file);
         if let Some(profile) = icc {
             let _ = encoder.set_icc_profile(profile);
