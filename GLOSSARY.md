@@ -1,6 +1,6 @@
 # photo-bench
 
-photo-bench benchmarks image codecs and safely converts a JPEG photo collection using one globally selected codec configuration.
+photo-bench benchmarks image codecs and safely converts a supported image collection using one globally selected codec configuration.
 
 ## Language
 
@@ -67,3 +67,19 @@ _Avoid_: fair comparison, normalized comparison
 **Quality score**:
 A weighted numeric score derived from enabled metrics inside a **Quality profile**.
 _Avoid_: weighted average
+
+**Canonical comparison image**:
+An orientation-applied lossless PNG with correct color-profile interpretation used as the input to metric evaluation.
+_Avoid_: normalized image, metric input
+
+**Boundary candidate**:
+A codec configuration near the quality-profile acceptance boundary that is selected for validation or refinement.
+_Avoid_: finalist, candidate setting
+
+**Original-copy fallback**:
+A conversion result where the original file is copied unchanged because the converted output did not satisfy the configured per-file size-reduction policy.
+_Avoid_: skipped conversion, passthrough
+
+**Chroma behavior class**:
+A codec output behavior category such as full chroma or quarter chroma used for fidelity-matched comparison.
+_Avoid_: subsampling mode, color format
