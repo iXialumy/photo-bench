@@ -8,7 +8,7 @@ use crate::pipeline::{
 use crate::profile::QualityProfile;
 use anyhow::{Context, Result, bail};
 use image::ImageDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,21 @@ pub struct ConversionOptions {
     pub copy_unsupported: bool,
     pub strict_metadata: bool,
     pub remove_gps: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ConversionState {
+    codec: String,
+    fidelity: String,
+    settings: BTreeMap<String, serde_json::Value>,
+    entries: BTreeMap<String, ConversionStateEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConversionStateEntry {
+    source_sha256: String,
+    output: PathBuf,
+    action: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,16 +92,55 @@ pub fn convert_collection(
     crate::codec::validate_settings(seed.codec, &seed.settings)?;
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
+    let state_path = output_root.join(".photo-bench-conversion-state.json");
+    let mut state = load_conversion_state(&state_path)
+        .filter(|state| {
+            state.codec == winner.codec.to_string()
+                && state.fidelity == winner.fidelity.to_string()
+                && state.settings == winner.settings
+        })
+        .unwrap_or_else(|| ConversionState {
+            codec: winner.codec.to_string(),
+            fidelity: winner.fidelity.to_string(),
+            settings: winner.settings.clone(),
+            entries: BTreeMap::new(),
+        });
     for image in &inventory.images {
-        let converted = convert_one(
-            image,
-            input_root,
-            output_root,
-            &seed,
-            profile,
-            tools,
-            options,
-        )?;
+        let key = image.relative_path.to_string_lossy().to_string();
+        let converted = if let Some(entry) = state.entries.get(&key).cloned() {
+            if entry.source_sha256 == image.sha256 && entry.output.is_file() {
+                resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
+            } else {
+                convert_one(
+                    image,
+                    input_root,
+                    output_root,
+                    &seed,
+                    profile,
+                    tools,
+                    options,
+                )?
+            }
+        } else {
+            convert_one(
+                image,
+                input_root,
+                output_root,
+                &seed,
+                profile,
+                tools,
+                options,
+            )?
+        };
+        state.entries.insert(
+            key,
+            ConversionStateEntry {
+                source_sha256: image.sha256.clone(),
+                output: converted.output.clone(),
+                action: converted.action.clone(),
+            },
+        );
+        write_conversion_state(&state_path, &state)?;
         expected_outputs.push(converted.output.clone());
         files.push(converted);
     }
@@ -128,6 +182,52 @@ pub fn convert_collection(
         skipped_unsupported,
         source_hashes_stable,
         unexpected_output_files,
+    })
+}
+
+fn load_conversion_state(path: &Path) -> Option<ConversionState> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+fn write_conversion_state(path: &Path, state: &ConversionState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(state)?)?;
+    Ok(())
+}
+
+fn resume_conversion(
+    image: &InputImage,
+    input_root: &Path,
+    entry: &ConversionStateEntry,
+    codec: CodecKind,
+    tools: &ToolPaths,
+    options: ConversionOptions,
+) -> Result<FileConversion> {
+    let output_size = fs::metadata(&entry.output)?.len();
+    let reduction_percent = 100.0 * (1.0 - output_size as f64 / image.size_bytes.max(1) as f64);
+    let verification = verify_output(image, &entry.output, codec, tools)?;
+    let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct;
+    let metadata_warnings = metadata_warnings(&image.path, &entry.output, direct_input, tools)?;
+    if options.strict_metadata && !metadata_warnings.is_empty() {
+        bail!(
+            "strict metadata verification failed for {}: {}",
+            image.path.display(),
+            metadata_warnings.join(", ")
+        );
+    }
+    Ok(FileConversion {
+        source: input_root.join(&image.relative_path),
+        output: entry.output.clone(),
+        codec: codec.to_string(),
+        action: entry.action.clone(),
+        source_size: image.size_bytes,
+        output_size,
+        reduction_percent,
+        encode_ms: 0,
+        metadata_warnings,
+        verification,
     })
 }
 
@@ -524,12 +624,14 @@ fn unexpected_files(output_root: &Path, expected: &[PathBuf]) -> Result<Vec<Path
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry.path().components().any(|component| {
-            matches!(
-                component.as_os_str().to_str(),
-                Some(".photo-bench-tmp" | "photo-bench-report")
-            )
-        }) {
+        if entry.file_name() == ".photo-bench-conversion-state.json"
+            || entry.path().components().any(|component| {
+                matches!(
+                    component.as_os_str().to_str(),
+                    Some(".photo-bench-tmp" | "photo-bench-report")
+                )
+            })
+        {
             continue;
         }
         let canonical = entry.path().canonicalize()?;
