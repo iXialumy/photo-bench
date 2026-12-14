@@ -485,6 +485,7 @@ fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<Ag
         ssimulacra2_p05: 0.0,
         butteraugli_max: 0.0,
         butteraugli_pnorm_mean: 0.0,
+        weighted_score: None,
         passes: true,
     })
 }

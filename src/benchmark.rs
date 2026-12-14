@@ -56,6 +56,7 @@ pub struct AggregateEvaluation {
     pub ssimulacra2_p05: f64,
     pub butteraugli_max: f64,
     pub butteraugli_pnorm_mean: f64,
+    pub weighted_score: Option<f64>,
     pub passes: bool,
 }
 
@@ -465,6 +466,29 @@ fn evaluate_group(
         .iter()
         .map(|measurement| measurement.encode_ms)
         .sum();
+    let ssimulacra2_mean = statistic(&ssim_values, &MetricStat::Mean).unwrap_or(f64::NAN);
+    let ssimulacra2_p05 = statistic(&ssim_values, &MetricStat::Percentile(5)).unwrap_or(f64::NAN);
+    let butteraugli_max = statistic(&butter_values, &MetricStat::Max).unwrap_or(f64::NAN);
+    let butteraugli_pnorm_mean =
+        statistic(&butter_pnorm_values, &MetricStat::Mean).unwrap_or(f64::NAN);
+    let weighted_score = profile.weighted_score(&BTreeMap::from([
+        (
+            ("ssimulacra2".to_string(), MetricStat::Mean),
+            ssimulacra2_mean,
+        ),
+        (
+            ("ssimulacra2".to_string(), MetricStat::Percentile(5)),
+            ssimulacra2_p05,
+        ),
+        (
+            ("butteraugli".to_string(), MetricStat::Max),
+            butteraugli_max,
+        ),
+        (
+            ("butteraugli_pnorm".to_string(), MetricStat::Mean),
+            butteraugli_pnorm_mean,
+        ),
+    ]));
     AggregateEvaluation {
         codec,
         fidelity,
@@ -475,11 +499,11 @@ fn evaluate_group(
         average_output_size: total_output_size as f64 / successful.len().max(1) as f64,
         total_output_size,
         average_encode_ms: encode_total as f64 / successful.len().max(1) as f64,
-        ssimulacra2_mean: statistic(&ssim_values, &MetricStat::Mean).unwrap_or(f64::NAN),
-        ssimulacra2_p05: statistic(&ssim_values, &MetricStat::Percentile(5)).unwrap_or(f64::NAN),
-        butteraugli_max: statistic(&butter_values, &MetricStat::Max).unwrap_or(f64::NAN),
-        butteraugli_pnorm_mean: statistic(&butter_pnorm_values, &MetricStat::Mean)
-            .unwrap_or(f64::NAN),
+        ssimulacra2_mean,
+        ssimulacra2_p05,
+        butteraugli_max,
+        butteraugli_pnorm_mean,
+        weighted_score,
         passes,
     }
 }
@@ -796,6 +820,7 @@ mod tests {
             ssimulacra2_p05: 0.0,
             butteraugli_max: 0.0,
             butteraugli_pnorm_mean: 0.0,
+            weighted_score: None,
             passes: false,
         });
         let up = step_quality_up(jxl).unwrap();
