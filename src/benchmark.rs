@@ -417,11 +417,12 @@ fn evaluate_one_inner(
 
 fn variant_id(seed: &EncoderSeed, image: &InputImage) -> String {
     let text = format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}",
         seed.codec,
         seed.fidelity,
         serde_json::to_string(&seed.settings.values).unwrap_or_default(),
-        image.sha256
+        image.sha256,
+        image.relative_path.display()
     );
     let digest = sha2::Sha256::digest(text.as_bytes());
     digest[..8]
