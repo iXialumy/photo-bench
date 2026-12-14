@@ -714,6 +714,9 @@ fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSe
         })?
     };
     let mut seed = seed_from_evaluation(base_evaluation);
+    if quality_axis_value(seed.codec, &seed.settings.values).is_none() {
+        return None;
+    }
     let passing: Vec<f64> = group
         .iter()
         .filter(|evaluation| evaluation.passes)
