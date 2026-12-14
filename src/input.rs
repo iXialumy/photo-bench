@@ -160,6 +160,14 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(extension.as_str(), "tif" | "tiff") && tiff_has_multiple_pages(path) {
+        bail!("multi-page TIFF inputs are not supported");
+    }
     let (image, _, _) = decode_source_image(path)?;
     let (width, height) = (image.width(), image.height());
     let stats = visual_stats(&image);
@@ -174,6 +182,79 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
         stats,
         chroma: detect_jpeg_chroma(path),
     })
+}
+
+fn tiff_has_multiple_pages(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 8 {
+        return false;
+    }
+    let little = match &bytes[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+    let u16_at = |offset: u64| -> Option<u16> {
+        let offset = usize::try_from(offset).ok()?;
+        let bytes = bytes.get(offset..offset + 2)?;
+        Some(if little {
+            u16::from_le_bytes([bytes[0], bytes[1]])
+        } else {
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        })
+    };
+    let u32_at = |offset: u64| -> Option<u32> {
+        let offset = usize::try_from(offset).ok()?;
+        let bytes = bytes.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        })
+    };
+    let u64_at = |offset: u64| -> Option<u64> {
+        let offset = usize::try_from(offset).ok()?;
+        let bytes = bytes.get(offset..offset + 8)?;
+        Some(if little {
+            u64::from_le_bytes(bytes.try_into().ok()?)
+        } else {
+            u64::from_be_bytes(bytes.try_into().ok()?)
+        })
+    };
+    let magic = u16_at(2);
+    let (mut offset, big) = match magic {
+        Some(42) => (u64::from(u32_at(4).unwrap_or(0)), false),
+        Some(43) if u16_at(4) == Some(8) => (u64_at(8).unwrap_or(0), true),
+        _ => return false,
+    };
+    let mut pages = 0;
+    while offset != 0 && pages < 2 {
+        let (count, entry_size) = if big {
+            (u64_at(offset), 20_u64)
+        } else {
+            (u16_at(offset).map(u64::from), 12_u64)
+        };
+        let Some(count) = count else {
+            return false;
+        };
+        let count_size = if big { 8 } else { 2 };
+        let Some(next_offset_position) = offset.checked_add(count_size).and_then(|position| {
+            count
+                .checked_mul(entry_size)
+                .and_then(|size| position.checked_add(size))
+        }) else {
+            return false;
+        };
+        offset = if big {
+            u64_at(next_offset_position).unwrap_or(0)
+        } else {
+            u64::from(u32_at(next_offset_position).unwrap_or(0))
+        };
+        pages += 1;
+    }
+    pages >= 2
 }
 
 fn detect_jpeg_chroma(path: &Path) -> Option<String> {
@@ -467,5 +548,20 @@ mod tests {
                 .count()
                 == 1
         );
+    }
+    #[test]
+    fn detects_multiple_tiff_pages() {
+        let bytes = [
+            b'I', b'I', 42, 0, 8, 0, 0, 0, // header
+            0, 0, 14, 0, 0, 0, // first empty IFD, next at 14
+            0, 0, 0, 0, 0, 0, // second empty IFD
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "photo-bench-multipage-test-{}.tif",
+            std::process::id()
+        ));
+        fs::write(&path, bytes).unwrap();
+        assert!(tiff_has_multiple_pages(&path));
+        let _ = fs::remove_file(path);
     }
 }
