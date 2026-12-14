@@ -125,6 +125,7 @@ pub fn convert_collection(
     let size_reduction_json = serde_json::to_string(&profile.size_reduction)?;
     let state_path = output_root.join(".photo-bench-conversion-state.json");
     let stored_state = load_conversion_state(&state_path);
+    let previous_state = stored_state.clone();
     check_existing_output_ownership(
         output_root,
         &inventory.images,
@@ -222,6 +223,7 @@ pub fn convert_collection(
             skipped_unsupported.push(file.relative_path);
         }
     }
+    remove_stale_state_artifacts(output_root, previous_state.as_ref(), &expected_outputs)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
     let source_hashes_stable = inventory
         .images
@@ -239,6 +241,38 @@ pub fn convert_collection(
         source_hashes_stable,
         unexpected_output_files,
     })
+}
+
+fn remove_stale_state_artifacts(
+    output_root: &Path,
+    state: Option<&ConversionState>,
+    expected: &[PathBuf],
+) -> Result<()> {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    let root = output_root.canonicalize()?;
+    let expected: std::collections::HashSet<_> = expected
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let artifacts = state
+        .entries
+        .values()
+        .map(|entry| &entry.output)
+        .chain(state.copied_sidecars.iter())
+        .chain(state.copied_unsupported.iter());
+    for artifact in artifacts {
+        if !artifact.is_file() {
+            continue;
+        }
+        let canonical = artifact.canonicalize()?;
+        if expected.contains(&canonical) || !canonical.starts_with(&root) {
+            continue;
+        }
+        fs::remove_file(artifact)?;
+    }
+    Ok(())
 }
 
 fn load_conversion_state(path: &Path) -> Option<ConversionState> {
