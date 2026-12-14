@@ -1,6 +1,6 @@
 use crate::benchmark::AggregateEvaluation;
 use crossterm::ExecutableCommand;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -78,6 +78,9 @@ fn picker_loop(
         if let Event::Key(key) = event::read()? {
             if key.kind != KeyEventKind::Press {
                 continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             match key.code {
                 KeyCode::Enter => return Ok(state.selected()),

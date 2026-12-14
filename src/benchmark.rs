@@ -86,6 +86,13 @@ pub fn run_benchmark(
     let input_root = input_root.canonicalize()?;
     let mut inventory = scan_collection(&input_root)?;
     let workdir_canonical = workdir.canonicalize()?;
+    if input_root.starts_with(&workdir_canonical) {
+        bail!(
+            "benchmark workdir {} must not contain the input directory {}",
+            workdir_canonical.display(),
+            input_root.display()
+        );
+    }
     inventory
         .images
         .retain(|image| !image.path.starts_with(&workdir_canonical));

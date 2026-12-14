@@ -819,10 +819,14 @@ fn choose_interactively(
             .iter()
             .map(|evaluation| (*evaluation).clone())
             .collect();
-        if let Ok(Some(index)) = photo_bench::ui::pick_candidate(&candidates) {
-            return Ok(candidates[index].clone());
+        match photo_bench::ui::pick_candidate(&candidates) {
+            Ok(Some(index)) => return Ok(candidates[index].clone()),
+            Ok(None) => return Ok(automatic_winner),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                bail!("interactive selection cancelled")
+            }
+            Err(_) => return Ok(automatic_winner),
         }
-        return Ok(automatic_winner);
     }
     println!("passing candidates:");
     for (index, evaluation) in passing.iter().enumerate() {
