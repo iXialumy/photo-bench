@@ -21,7 +21,7 @@ pub struct ConversionOptions {
     pub remove_gps: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConversionState {
     codec: String,
     fidelity: String,
@@ -78,8 +78,15 @@ pub fn convert_collection(
         bail!("input and output directories must be different");
     }
     fs::create_dir_all(output_root)?;
-    if input_root.canonicalize()? == output_root.canonicalize()? {
+    let input_canonical = input_root.canonicalize()?;
+    let output_canonical = output_root.canonicalize()?;
+    if input_canonical == output_canonical {
         bail!("input and output directories must not alias the same directory");
+    }
+    if input_canonical.starts_with(&output_canonical)
+        || output_canonical.starts_with(&input_canonical)
+    {
+        bail!("input and output directories must not overlap");
     }
     let inventory = scan_collection(input_root)?;
     if inventory.images.is_empty() {
@@ -105,7 +112,14 @@ pub fn convert_collection(
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
     let state_path = output_root.join(".photo-bench-conversion-state.json");
-    let mut state = load_conversion_state(&state_path)
+    let stored_state = load_conversion_state(&state_path);
+    check_existing_output_ownership(
+        output_root,
+        &inventory.images,
+        codec_extension(seed.codec),
+        stored_state.as_ref(),
+    )?;
+    let mut state = stored_state
         .filter(|state| {
             state.codec == winner.codec.to_string()
                 && state.fidelity == winner.fidelity.to_string()
@@ -575,6 +589,49 @@ fn codec_extension(codec: CodecKind) -> &'static str {
         CodecKind::WebP => "webp",
         CodecKind::MozJpeg => "jpg",
     }
+}
+
+fn check_existing_output_ownership(
+    output_root: &Path,
+    images: &[InputImage],
+    codec_extension: &str,
+    state: Option<&ConversionState>,
+) -> Result<()> {
+    let owned: std::collections::HashSet<&Path> = state
+        .map(|state| {
+            state
+                .entries
+                .values()
+                .map(|entry| entry.output.as_path())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut collisions = Vec::new();
+    for image in images {
+        let mut relative = image.relative_path.clone();
+        relative.set_extension(codec_extension);
+        let converted = output_root.join(&relative);
+        let source_extension = image
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(codec_extension);
+        let fallback = converted.with_extension(source_extension);
+        for target in [converted, fallback] {
+            if target.is_file() && !owned.contains(target.as_path()) {
+                collisions.push(target.display().to_string());
+            }
+        }
+    }
+    collisions.sort();
+    collisions.dedup();
+    if !collisions.is_empty() {
+        bail!(
+            "output files already exist and are not recorded conversion artifacts: {}",
+            collisions.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn check_unsupported_copy_collisions(
