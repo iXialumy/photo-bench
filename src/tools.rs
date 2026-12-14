@@ -99,6 +99,12 @@ fn packages() -> Vec<PackageSpec> {
             provides: EXIFTOOLS,
         },
     ]
+    .into_iter()
+    .filter(|package| {
+        std::env::consts::ARCH == "x86_64"
+            || !matches!(package.id, "jxl" | "avif" | "webp")
+    })
+    .collect()
 }
 
 pub fn detect_tools(paths: &AppPaths) -> Vec<ToolStatus> {
@@ -135,10 +141,10 @@ fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
 }
 
 fn tool_version(path: &Path) -> Option<String> {
-    if path
-        .file_name()
-        .is_some_and(|name| name == "ssimulacra2" || name == "butteraugli_main")
-    {
+    if path.file_name().is_some_and(|name| {
+        name == "ssimulacra2" || name == "butteraugli_main" || name == "jxlinfo"
+    }) {
+        Command::new(path).output().ok()?;
         let bytes = fs::read(path).ok()?;
         let digest = Sha256::digest(&bytes);
         let fingerprint = digest
@@ -178,6 +184,9 @@ fn tool_version(path: &Path) -> Option<String> {
 }
 
 fn tool_version_is_acceptable(status: &ToolStatus) -> bool {
+    if status.version.is_none() {
+        return false;
+    }
     if matches!(status.name.as_str(), "cjpeg" | "djpeg") {
         return status
             .version
@@ -241,7 +250,10 @@ pub fn install_missing(paths: &AppPaths, statuses: &[ToolStatus]) -> Result<Vec<
 
     let still_missing: Vec<_> = missing
         .iter()
-        .filter(|tool| !paths.tool_cache.join("bin").join(*tool).is_file())
+        .filter(|tool| {
+            let status = detect_tool(paths, tool);
+            status.source == ToolSource::Missing || !tool_version_is_acceptable(&status)
+        })
         .cloned()
         .collect();
     if !still_missing.is_empty() {
