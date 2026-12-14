@@ -28,6 +28,18 @@ _Avoid_: metric wrapper, scorer
 The boundary that encodes, decodes, validates capabilities, and records versioned settings for one image codec.
 _Avoid_: codec wrapper, encoder plugin
 
+**Codec allowlist**:
+The codecs eligible for benchmarking or selection in one run.
+_Avoid_: enabled codecs, supported codecs
+
+**Interactive selection**:
+The mode where photo-bench presents benchmark trade-offs and the user chooses the final codec configuration.
+_Avoid_: manual mode, TUI mode
+
+**Automatic selection**:
+The mode where photo-bench chooses the minimum-size codec configuration satisfying the selected **Quality profile**.
+_Avoid_: non-interactive mode, best codec mode
+
 **Quality profile**:
 A named set of metric constraints, boolean composition, and optional weighted scoring used to accept, reject, or rank codec configurations.
 _Avoid_: preset, quality setting
