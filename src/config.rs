@@ -30,7 +30,6 @@ pub struct BenchmarkConfig {
     pub screening_images: usize,
     pub validation_images: usize,
     pub refinement_budget: usize,
-    pub full_matrix: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +64,6 @@ impl Default for BenchmarkConfig {
             screening_images: 30,
             validation_images: 70,
             refinement_budget: 12,
-            full_matrix: false,
         }
     }
 }
