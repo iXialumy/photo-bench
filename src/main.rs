@@ -343,7 +343,23 @@ fn execute_benchmark(
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
     fs::create_dir_all(workdir)?;
     let workdir = &workdir.canonicalize()?;
-    let database_path = workdir.join("photo-bench.sqlite3");
+    let private_dir = workdir.join(".photo-bench-private");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(error) = builder.create(&private_dir)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&private_dir)?;
+    let database_path = private_dir.join("photo-bench.sqlite3");
     if fs::symlink_metadata(&database_path)
         .ok()
         .is_some_and(|metadata| metadata.file_type().is_symlink())
