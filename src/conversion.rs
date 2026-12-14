@@ -140,21 +140,24 @@ pub fn convert_collection(
         });
     for image in &inventory.images {
         let key = image.relative_path.to_string_lossy().to_string();
-        let converted = if let Some(entry) = state.entries.get(&key).cloned() {
-            if entry.source_sha256 == image.sha256 && entry.output.is_file() {
-                resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
-            } else {
-                convert_one(
-                    image,
-                    input_root,
-                    output_root,
-                    &seed,
-                    profile,
-                    tools,
-                    options,
-                )?
-            }
+        let converted = if let Some(entry) = state.entries.get(&key).cloned()
+            && entry.source_sha256 == image.sha256
+            && entry.output.is_file()
+        {
+            resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
         } else {
+            let key = key.clone();
+            let mut record = |conversion: &FileConversion| {
+                state.entries.insert(
+                    key.clone(),
+                    ConversionStateEntry {
+                        source_sha256: image.sha256.clone(),
+                        output: conversion.output.clone(),
+                        action: conversion.action.clone(),
+                    },
+                );
+                write_conversion_state(&state_path, &state)
+            };
             convert_one(
                 image,
                 input_root,
@@ -163,17 +166,9 @@ pub fn convert_collection(
                 profile,
                 tools,
                 options,
+                &mut record,
             )?
         };
-        state.entries.insert(
-            key,
-            ConversionStateEntry {
-                source_sha256: image.sha256.clone(),
-                output: converted.output.clone(),
-                action: converted.action.clone(),
-            },
-        );
-        write_conversion_state(&state_path, &state)?;
         expected_outputs.push(converted.output.clone());
         files.push(converted);
     }
@@ -232,7 +227,9 @@ fn write_conversion_state(path: &Path, state: &ConversionState) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_string_pretty(state)?)?;
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, serde_json::to_string_pretty(state)?)?;
+    fs::rename(&temporary, path)?;
     Ok(())
 }
 
@@ -280,6 +277,7 @@ fn convert_one(
     profile: &QualityProfile,
     tools: &ToolPaths,
     options: ConversionOptions,
+    before_publish: &mut dyn FnMut(&FileConversion) -> Result<()>,
 ) -> Result<FileConversion> {
     let extension = codec_extension(seed.codec);
     let mut relative = image.relative_path.clone();
@@ -370,11 +368,9 @@ fn convert_one(
         );
     }
     ensure_output_parent(output_root, &output_path)?;
-    fs::rename(&staged_output, &output_path)?;
-    let _ = fs::remove_dir_all(&workdir);
-    Ok(FileConversion {
+    let conversion = FileConversion {
         source: input_root.join(&image.relative_path),
-        output: output_path,
+        output: output_path.clone(),
         codec: seed.codec.to_string(),
         action: action.to_string(),
         source_size: image.size_bytes,
@@ -383,7 +379,11 @@ fn convert_one(
         encode_ms,
         metadata_warnings,
         verification,
-    })
+    };
+    before_publish(&conversion)?;
+    fs::rename(&staged_output, &output_path)?;
+    let _ = fs::remove_dir_all(&workdir);
+    Ok(conversion)
 }
 
 fn remove_gps_metadata(path: &Path, tools: &ToolPaths) -> Result<()> {
