@@ -198,14 +198,14 @@ pub fn convert_collection(
             let target =
                 reassociated_sidecar_path(output_root, image, sidecar, &files[index].output);
             ensure_output_parent(output_root, &target)?;
+            state.copied_sidecars.push(target.clone());
+            write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&sidecar.path, &target)?;
             if options.remove_gps {
                 remove_gps_metadata(&target, tools)?;
                 copy_file_times(&sidecar.path, &target)?;
             }
             copied_sidecars.push(target.clone());
-            state.copied_sidecars.push(target.clone());
-            write_conversion_state(&state_path, &state)?;
             expected_outputs.push(target);
         }
     }
@@ -215,10 +215,10 @@ pub fn convert_collection(
         if options.copy_unsupported {
             let target = output_root.join(&file.relative_path);
             ensure_output_parent(output_root, &target)?;
-            copy_file_preserving_times(&file.path, &target)?;
-            copied_unsupported.push(target.clone());
             state.copied_unsupported.push(target.clone());
             write_conversion_state(&state_path, &state)?;
+            copy_file_preserving_times(&file.path, &target)?;
+            copied_unsupported.push(target.clone());
             expected_outputs.push(target);
         } else {
             skipped_unsupported.push(file.relative_path);
