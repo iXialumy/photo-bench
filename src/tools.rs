@@ -109,14 +109,6 @@ pub fn detect_tools(paths: &AppPaths) -> Vec<ToolStatus> {
 }
 
 fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
-    if let Ok(path) = which::which(name) {
-        return ToolStatus {
-            name: name.to_string(),
-            source: ToolSource::System,
-            version: tool_version(&path),
-            path: Some(path),
-        };
-    }
     let managed = paths.tool_cache.join("bin").join(name);
     if managed.is_file() {
         return ToolStatus {
@@ -124,6 +116,14 @@ fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
             source: ToolSource::Managed,
             version: tool_version(&managed),
             path: Some(managed),
+        };
+    }
+    if let Ok(path) = which::which(name) {
+        return ToolStatus {
+            name: name.to_string(),
+            source: ToolSource::System,
+            version: tool_version(&path),
+            path: Some(path),
         };
     }
     ToolStatus {
@@ -156,10 +156,39 @@ fn tool_version(path: &Path) -> Option<String> {
     None
 }
 
+fn tool_version_is_acceptable(status: &ToolStatus) -> bool {
+    if !matches!(status.name.as_str(), "avifenc" | "avifdec") {
+        return true;
+    }
+    let Some(version) = &status.version else {
+        return false;
+    };
+    let Some((major, minor, _)) = parse_semver(version) else {
+        return false;
+    };
+    (major, minor) >= (1, 4)
+}
+
+fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let token = version
+        .split_whitespace()
+        .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|part| part.split('-').next()?.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
 pub fn missing_tools(statuses: &[ToolStatus]) -> Vec<String> {
     statuses
         .iter()
-        .filter(|status| status.source == ToolSource::Missing)
+        .filter(|status| {
+            status.source == ToolSource::Missing || !tool_version_is_acceptable(status)
+        })
         .map(|status| status.name.clone())
         .collect()
 }
@@ -451,5 +480,10 @@ mod tests {
         for tool in required_tool_names() {
             assert!(provided.contains(&tool), "{tool} is not provided");
         }
+    }
+    #[test]
+    fn avif_tool_versions_require_png_orientation_support() {
+        assert!(parse_semver("Version: 1.4.2 (dav1d)").unwrap() >= (1, 4, 0));
+        assert!(parse_semver("Version: 1.3.0").unwrap() < (1, 4, 0));
     }
 }
