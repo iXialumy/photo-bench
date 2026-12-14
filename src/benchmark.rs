@@ -115,6 +115,9 @@ pub fn run_benchmark(
         config.benchmark.screening_images,
         config.benchmark.validation_images,
     );
+    if screening.is_empty() {
+        bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
+    }
     let references = prepare_references(&screening, &validation, workdir)?;
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;

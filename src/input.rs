@@ -530,11 +530,16 @@ pub fn select_benchmark_images(
     screening_count: usize,
     validation_count: usize,
 ) -> (Vec<InputImage>, Vec<InputImage>, bool) {
-    let mut remaining = images.to_vec();
+    let measurable: Vec<_> = images
+        .iter()
+        .filter(|image| image.width >= 8 && image.height >= 8)
+        .cloned()
+        .collect();
+    let mut remaining = measurable.clone();
     remaining.sort_by(|left, right| left.sha256.cmp(&right.sha256));
     remaining.dedup_by(|next, previous| next.sha256 == previous.sha256);
     if remaining.len() <= exhaustive_threshold {
-        return (images.to_vec(), images.to_vec(), true);
+        return (measurable.clone(), measurable.clone(), true);
     }
     let target_total = sampled_total.min(remaining.len());
     let screening_target = if target_total > 1 {
@@ -630,8 +635,8 @@ mod tests {
             path: PathBuf::new(),
             relative_path: PathBuf::new(),
             size_bytes: 1,
-            width: 1,
-            height: 1,
+            width: 8,
+            height: 8,
             sha256: "a".into(),
             stats: VisualStats {
                 brightness: 0.0,
@@ -656,8 +661,8 @@ mod tests {
                 path: PathBuf::new(),
                 relative_path: PathBuf::new(),
                 size_bytes: 1,
-                width: 1,
-                height: 1,
+                width: 8,
+                height: 8,
                 sha256: hash.into(),
                 stats: VisualStats {
                     brightness: 0.0,
@@ -690,8 +695,8 @@ mod tests {
                 path: PathBuf::new(),
                 relative_path: PathBuf::new(),
                 size_bytes: 1,
-                width: 1,
-                height: 1,
+                width: 8,
+                height: 8,
                 sha256: index.to_string(),
                 stats: VisualStats {
                     brightness: 0.0,
@@ -709,6 +714,35 @@ mod tests {
         assert!(!exhaustive);
         assert_eq!(screening.len(), 29);
         assert_eq!(validation.len(), 1);
+    }
+
+    #[test]
+    fn tiny_images_are_excluded_from_metric_sampling() {
+        fn image(hash: &str, width: u32) -> InputImage {
+            InputImage {
+                path: PathBuf::new(),
+                relative_path: PathBuf::new(),
+                size_bytes: 1,
+                width,
+                height: width,
+                sha256: hash.into(),
+                stats: VisualStats {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    edge_density: 0.0,
+                    colorfulness: 0.0,
+                    entropy: 0.0,
+                },
+                chroma: None,
+                has_alpha: false,
+            }
+        }
+        let images = vec![image("tiny", 7), image("normal", 8)];
+        let (screening, validation, exhaustive) = select_benchmark_images(&images, 50, 100, 30, 70);
+        assert!(exhaustive);
+        assert_eq!(screening.len(), 1);
+        assert_eq!(validation.len(), 1);
+        assert_eq!(screening[0].sha256, "normal");
     }
 
     #[test]
@@ -780,8 +814,8 @@ mod tests {
                 path: PathBuf::new(),
                 relative_path: PathBuf::new(),
                 size_bytes: 1,
-                width: 1,
-                height: 1,
+                width: 8,
+                height: 8,
                 sha256: hash.into(),
                 stats: VisualStats {
                     brightness: 0.0,
