@@ -23,6 +23,7 @@ pub struct ConversionOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConversionState {
+    input_root: PathBuf,
     codec: String,
     fidelity: String,
     settings: BTreeMap<String, serde_json::Value>,
@@ -185,6 +186,13 @@ pub fn convert_collection(
     let stored_state = load_conversion_state(&state_path);
     let previous_state = stored_state.clone();
     if let Some(state) = stored_state.as_ref() {
+        if state.input_root != input_canonical {
+            bail!(
+                "output directory {} contains conversion state for a different input collection {}; use a different output directory or remove the old outputs explicitly",
+                output_root.display(),
+                state.input_root.display()
+            );
+        }
         check_state_artifacts_unmodified(state)?;
     }
     check_existing_output_ownership(
@@ -211,6 +219,7 @@ pub fn convert_collection(
         }
     } else {
         ConversionState {
+            input_root: input_canonical.clone(),
             codec: winner.codec.to_string(),
             fidelity: winner.fidelity.to_string(),
             settings: winner.settings.clone(),
