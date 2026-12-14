@@ -83,7 +83,18 @@ pub fn run_benchmark(
     sink: Option<&MeasurementSink<'_>>,
 ) -> Result<BenchmarkOutcome> {
     fs::create_dir_all(workdir)?;
-    let inventory = scan_collection(input_root)?;
+    let input_root = input_root.canonicalize()?;
+    let mut inventory = scan_collection(&input_root)?;
+    let workdir_canonical = workdir.canonicalize()?;
+    inventory
+        .images
+        .retain(|image| !image.path.starts_with(&workdir_canonical));
+    inventory
+        .unsupported
+        .retain(|file| !file.path.starts_with(&workdir_canonical));
+    inventory
+        .sidecars
+        .retain(|file| !file.path.starts_with(&workdir_canonical));
     if inventory.images.is_empty() {
         bail!(
             "no supported input images found in {}",
