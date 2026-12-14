@@ -119,6 +119,7 @@ pub fn convert_collection(
             &inventory.unsupported,
             codec_extension(seed.codec),
         )?;
+        check_reserved_output_collisions(&inventory.unsupported)?;
     }
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
@@ -787,6 +788,29 @@ fn check_unsupported_copy_collisions(
     if !collisions.is_empty() {
         bail!(
             "unsupported files would overwrite converted outputs: {}",
+            collisions.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn check_reserved_output_collisions(unsupported: &[UnsupportedFile]) -> Result<()> {
+    let collisions: Vec<_> = unsupported
+        .iter()
+        .filter(|file| {
+            file.relative_path == Path::new(".photo-bench-conversion-state.json")
+                || file.relative_path.components().any(|component| {
+                    matches!(
+                        component.as_os_str().to_str(),
+                        Some(".photo-bench-tmp" | "photo-bench-report")
+                    )
+                })
+        })
+        .map(|file| file.relative_path.display().to_string())
+        .collect();
+    if !collisions.is_empty() {
+        bail!(
+            "unsupported files collide with photo-bench output files: {}",
             collisions.join(", ")
         );
     }
