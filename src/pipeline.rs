@@ -117,9 +117,18 @@ pub fn prepare_intermediate(
 }
 
 fn write_ppm_from_image(source: &Path, destination: &Path) -> Result<()> {
-    let image = image::open(source)?.to_rgb8();
-    let mut bytes = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
-    bytes.extend_from_slice(image.as_raw());
+    let image = image::open(source)?;
+    let bytes = if matches!(image.color(), image::ColorType::L8 | image::ColorType::L16) {
+        let image = image.to_luma8();
+        let mut bytes = format!("P5\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+        bytes.extend_from_slice(image.as_raw());
+        bytes
+    } else {
+        let image = image.to_rgb8();
+        let mut bytes = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+        bytes.extend_from_slice(image.as_raw());
+        bytes
+    };
     fs::write(destination, bytes)?;
     Ok(())
 }
@@ -427,6 +436,25 @@ mod tests {
             encoder_input_mode(CodecKind::Jxl, &source),
             EncoderInputMode::CanonicalPng
         );
+    }
+
+    #[test]
+    fn grayscale_images_stay_grayscale_for_mozjpeg() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("gray.png");
+        let output = directory.path().join("gray.ppm");
+        let file = std::fs::File::create(&source).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[17, 229]).unwrap();
+        drop(writer);
+
+        write_ppm_from_image(&source, &output).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"P5\n2 1\n255\n"));
+        assert_eq!(&bytes[bytes.len() - 2..], &[17, 229]);
     }
 
     #[test]
