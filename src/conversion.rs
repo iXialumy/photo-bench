@@ -377,21 +377,19 @@ pub fn convert_collection(
     }
     remove_stale_state_artifacts(output_root, previous_state.as_ref(), &expected_outputs)?;
     state.previous_artifacts.clear();
-    state.entries.retain(|_, entry| {
-        expected_outputs
-            .iter()
-            .any(|expected| same_file_path(expected, &entry.output))
-    });
-    state.copied_sidecars.retain(|artifact| {
-        expected_outputs
-            .iter()
-            .any(|expected| same_file_path(expected, &artifact.path))
-    });
-    state.copied_unsupported.retain(|artifact| {
-        expected_outputs
-            .iter()
-            .any(|expected| same_file_path(expected, &artifact.path))
-    });
+    let expected_output_keys: std::collections::HashSet<_> = expected_outputs
+        .iter()
+        .map(|path| canonical_path_key(path))
+        .collect();
+    state
+        .entries
+        .retain(|_, entry| expected_output_keys.contains(&canonical_path_key(&entry.output)));
+    state
+        .copied_sidecars
+        .retain(|artifact| expected_output_keys.contains(&canonical_path_key(&artifact.path)));
+    state
+        .copied_unsupported
+        .retain(|artifact| expected_output_keys.contains(&canonical_path_key(&artifact.path)));
     write_conversion_state(&state_path, &state)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
     let source_hashes_stable = inventory
@@ -1224,6 +1222,10 @@ fn check_existing_output_ownership(
 }
 
 fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn canonical_path_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
