@@ -702,7 +702,20 @@ fn metadata_warnings(
     for tag in source_tags.keys() {
         if matches!(
             tag.as_str(),
-            "SourceFile" | "Orientation" | "ProfileDescription"
+            "SourceFile"
+                | "Orientation"
+                | "ProfileDescription"
+                | "Compression"
+                | "ExifByteOrder"
+                | "BitsPerSample"
+                | "PhotometricInterpretation"
+                | "PlanarConfiguration"
+                | "RowsPerStrip"
+                | "SamplesPerPixel"
+                | "StripByteCounts"
+                | "StripOffsets"
+                | "ImageWidth"
+                | "ImageHeight"
         ) || (remove_gps && tag.starts_with("GPS"))
         {
             continue;
