@@ -81,6 +81,9 @@ enum Commands {
         /// Copy unsupported files instead of skipping and reporting them
         #[arg(long)]
         copy_unsupported: bool,
+        /// Permit conversion with a different encoder version than the benchmark
+        #[arg(long)]
+        allow_tool_version_drift: bool,
     },
     /// Inspect quality profiles
     Profile {
@@ -149,6 +152,7 @@ fn run() -> Result<()> {
             settings,
             profile,
             copy_unsupported,
+            allow_tool_version_drift,
         }) => run_convert_command(
             &paths,
             &input,
@@ -158,6 +162,7 @@ fn run() -> Result<()> {
             settings,
             &profile,
             copy_unsupported,
+            allow_tool_version_drift,
         ),
         Some(Commands::Profile { action }) => run_profile(&paths, action),
         None => guided_workflow(
@@ -292,7 +297,8 @@ fn execute_benchmark(
         config.codecs.allowlist = codecs;
     }
     let profile = load_profile(paths, profile_name)?;
-    let tools = checked_tools(paths)?;
+    let statuses = checked_tool_statuses(paths)?;
+    let tools = ToolPaths::from_statuses(&statuses);
     let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
     let cached = database
         .latest_run(input, workdir)?
@@ -314,7 +320,7 @@ fn execute_benchmark(
         .cloned()
         .collect();
     database.insert_measurements(run_id, &new_measurements)?;
-    write_benchmark_summary(workdir, &outcome)?;
+    write_benchmark_summary(workdir, &outcome, &statuses)?;
     Ok(outcome)
 }
 
@@ -330,7 +336,11 @@ fn measurement_key(measurement: &photo_bench::benchmark::VariantMeasurement) -> 
     )
 }
 
-fn write_benchmark_summary(workdir: &Path, outcome: &BenchmarkOutcome) -> Result<()> {
+fn write_benchmark_summary(
+    workdir: &Path,
+    outcome: &BenchmarkOutcome,
+    statuses: &[photo_bench::tools::ToolStatus],
+) -> Result<()> {
     std::fs::create_dir_all(workdir)?;
     std::fs::write(
         workdir.join("benchmark-summary.json"),
@@ -339,6 +349,9 @@ fn write_benchmark_summary(workdir: &Path, outcome: &BenchmarkOutcome) -> Result
             "validation_evaluations": outcome.validation_evaluations,
             "screening_evaluations": outcome.screening_evaluations,
             "exhaustive": outcome.exhaustive,
+            "tool_versions": statuses.iter().filter_map(|status| {
+                status.version.clone().map(|version| (status.name.clone(), version))
+            }).collect::<std::collections::BTreeMap<_, _>>(),
         }))?,
     )?;
     let mut csv = String::from(
@@ -417,7 +430,7 @@ fn print_benchmark_outcome(outcome: &BenchmarkOutcome) {
     }
 }
 
-fn checked_tools(paths: &AppPaths) -> Result<ToolPaths> {
+fn checked_tool_statuses(paths: &AppPaths) -> Result<Vec<photo_bench::tools::ToolStatus>> {
     let statuses = detect_tools(paths);
     let missing = missing_tools(&statuses);
     if !missing.is_empty() {
@@ -426,7 +439,11 @@ fn checked_tools(paths: &AppPaths) -> Result<ToolPaths> {
             missing.join(", ")
         );
     }
-    Ok(ToolPaths::from_statuses(&statuses))
+    Ok(statuses)
+}
+
+fn checked_tools(paths: &AppPaths) -> Result<ToolPaths> {
+    Ok(ToolPaths::from_statuses(&checked_tool_statuses(paths)?))
 }
 
 fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<AggregateEvaluation> {
@@ -453,17 +470,49 @@ fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<Ag
     })
 }
 
-fn winner_from_benchmark(path: &Path) -> Result<AggregateEvaluation> {
+fn winner_from_benchmark(
+    path: &Path,
+    paths: &AppPaths,
+    allow_tool_version_drift: bool,
+) -> Result<AggregateEvaluation> {
     let summary: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
         path.join("benchmark-summary.json"),
     )?)?;
-    serde_json::from_value(
+    let winner: AggregateEvaluation = serde_json::from_value(
         summary
             .get("winner")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("benchmark summary has no winner"))?,
-    )
-    .map_err(Into::into)
+    )?;
+    if !allow_tool_version_drift {
+        let encoder = encoder_tool_name(winner.codec);
+        if let Some(benchmarked) = summary
+            .get("tool_versions")
+            .and_then(|versions| versions.get(encoder))
+            .and_then(|version| version.as_str())
+        {
+            let current = detect_tools(paths)
+                .into_iter()
+                .find(|status| status.name == encoder)
+                .and_then(|status| status.version);
+            if current.as_deref() != Some(benchmarked) {
+                bail!(
+                    "encoder version drift for {encoder}: benchmarked `{benchmarked}`, current `{}`; pass --allow-tool-version-drift to override",
+                    current.unwrap_or_else(|| "unknown".to_string())
+                );
+            }
+        }
+    }
+    Ok(winner)
+}
+
+fn encoder_tool_name(codec: photo_bench::codec::CodecKind) -> &'static str {
+    match codec {
+        photo_bench::codec::CodecKind::Jxl => "cjxl",
+        photo_bench::codec::CodecKind::Avif => "avifenc",
+        photo_bench::codec::CodecKind::WebP => "cwebp",
+        photo_bench::codec::CodecKind::MozJpeg => "cjpeg",
+    }
 }
 
 fn convert_with_winner(
@@ -519,9 +568,10 @@ fn run_convert_command(
     settings: Option<String>,
     profile_name: &str,
     copy_unsupported: bool,
+    allow_tool_version_drift: bool,
 ) -> Result<()> {
     let winner = if let Some(benchmark) = benchmark {
-        winner_from_benchmark(&benchmark)?
+        winner_from_benchmark(&benchmark, paths, allow_tool_version_drift)?
     } else {
         explicit_winner(codec, settings)?
     };

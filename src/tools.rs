@@ -135,8 +135,15 @@ fn detect_tool(paths: &AppPaths, name: &str) -> ToolStatus {
 }
 
 fn tool_version(path: &Path) -> Option<String> {
-    for args in [["--version"], ["-version"], ["-ver"]] {
-        let output = Command::new(path).args(args).output().ok()?;
+    let attempts: &[&[&str]] = if path.file_name().is_some_and(|name| name == "exiftool") {
+        &[&["-ver"], &["--version"], &["-version"]]
+    } else {
+        &[&["--version"], &["-version"], &["-ver"]]
+    };
+    for args in attempts {
+        let Ok(output) = Command::new(path).args(*args).output() else {
+            continue;
+        };
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
