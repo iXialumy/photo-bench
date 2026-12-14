@@ -136,7 +136,8 @@ impl PngColorMetadata {
         if let Some(cicp) = self.cicp {
             return !(cicp.color_primaries == 1
                 && cicp.transfer_function == 13
-                && cicp.matrix_coefficients == 0);
+                && cicp.matrix_coefficients == 0
+                && cicp.is_video_full_range_image);
         }
         let has_gamma = self.gamma_scaled.is_some();
         let nonstandard_chromaticities = self.chromaticities.is_some_and(|chromaticities| {
@@ -278,13 +279,38 @@ fn srgb_icc_profile() -> Result<Vec<u8>> {
         .context("encoding canonical sRGB ICC profile")
 }
 
+fn expand_narrow_range_samples(samples: &mut [u16], stride: usize, source_16bit: bool) {
+    let scale = if source_16bit { 256.0 } else { 257.0 };
+    let black = 16.0 * scale;
+    let white = 235.0 * scale;
+    for pixel in samples.chunks_exact_mut(stride) {
+        for sample in &mut pixel[..3] {
+            let expanded = (*sample as f32 - black) * (65535.0 / (white - black));
+            *sample = expanded.round().clamp(0.0, 65535.0) as u16;
+        }
+    }
+}
+
 fn normalize_png_color(image: &DynamicImage, metadata: PngColorMetadata) -> Result<DynamicImage> {
     let source_profile = png_source_profile(metadata)?;
     let destination_profile = ColorProfile::new_srgb();
     let options = TransformOptions::default();
     let (width, height) = (image.width(), image.height());
+    let narrow_range = metadata
+        .cicp
+        .is_some_and(|cicp| !cicp.is_video_full_range_image);
+    let source_16bit = matches!(
+        image.color(),
+        image::ColorType::L16
+            | image::ColorType::La16
+            | image::ColorType::Rgb16
+            | image::ColorType::Rgba16
+    );
     if image.color().has_alpha() {
-        let source = image.to_rgba16();
+        let mut source = image.to_rgba16();
+        if narrow_range {
+            expand_narrow_range_samples(source.as_mut(), 4, source_16bit);
+        }
         let mut destination = vec![0; source.as_raw().len()];
         source_profile
             .create_transform_16bit(Layout::Rgba, &destination_profile, Layout::Rgba, options)?
@@ -294,7 +320,10 @@ fn normalize_png_color(image: &DynamicImage, metadata: PngColorMetadata) -> Resu
             .map(DynamicImage::ImageRgba16)
             .context("creating normalized 16-bit RGBA image")
     } else {
-        let source = image.to_rgb16();
+        let mut source = image.to_rgb16();
+        if narrow_range {
+            expand_narrow_range_samples(source.as_mut(), 3, source_16bit);
+        }
         let mut destination = vec![0; source.as_raw().len()];
         source_profile
             .create_transform_16bit(Layout::Rgb, &destination_profile, Layout::Rgb, options)?
@@ -982,12 +1011,18 @@ mod tests {
         !crc
     }
 
-    fn write_cicp_png(path: &Path, color_primaries: u8, transfer: u8, pixel: [u8; 3]) {
+    fn write_cicp_png(
+        path: &Path,
+        color_primaries: u8,
+        transfer: u8,
+        pixel: [u8; 3],
+        full_range: u8,
+    ) {
         write_gamma_png(path, 100_000, pixel);
         let png = fs::read(path).unwrap();
         let mut data = Vec::new();
         data.extend_from_slice(b"cICP");
-        data.extend_from_slice(&[color_primaries, transfer, 0, 1]);
+        data.extend_from_slice(&[color_primaries, transfer, 0, full_range]);
         let crc = png_crc32(&data);
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&4u32.to_be_bytes());
@@ -1006,12 +1041,29 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let bt2020 = directory.path().join("bt2020.png");
         let srgb = directory.path().join("srgb.png");
-        write_cicp_png(&bt2020, 9, 8, [200, 100, 50]);
-        write_cicp_png(&srgb, 1, 13, [200, 100, 50]);
+        write_cicp_png(&bt2020, 9, 8, [200, 100, 50], 1);
+        write_cicp_png(&srgb, 1, 13, [200, 100, 50], 1);
         let (bt2020, bt2020_icc, _) = decode_source_image(&bt2020).unwrap();
         let (srgb, _, _) = decode_source_image(&srgb).unwrap();
         assert_ne!(bt2020.to_rgb8().as_raw()[..3], srgb.to_rgb8().as_raw()[..3]);
         assert!(bt2020_icc.is_some());
+    }
+
+    #[test]
+    fn narrow_range_cicp_pngs_are_expanded_to_full_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("narrow.png");
+        write_cicp_png(&source, 1, 13, [16, 128, 235], 0);
+        let (image, icc, _) = decode_source_image(&source).unwrap();
+        let rgb = image.to_rgb8();
+        assert!(rgb.as_raw()[0] <= 1, "{}", rgb.as_raw()[0]);
+        assert!(
+            (rgb.as_raw()[1] as i16 - 130).abs() <= 1,
+            "{}",
+            rgb.as_raw()[1]
+        );
+        assert!(rgb.as_raw()[2] >= 254, "{}", rgb.as_raw()[2]);
+        assert!(icc.is_some());
     }
 
     #[test]
