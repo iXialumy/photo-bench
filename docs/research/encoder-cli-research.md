@@ -243,3 +243,60 @@ The remaining 1–4 slots can go to `cjxl -e 7 -d 1.5` (a cheaper fallback point
 8. **MozJPEG has no release that matches "current"**: master reports 5.0.0, the newest tag is v4.1.5 and the newest GitHub Release is v4.1.1, and there are no official binaries (table above). Record the commit hash in benchmark metadata. The quality-dependent sampling behaviour is also in v4.1.5 (checked with `git merge-base`).
 9. **AVIF 16-bit Sample Transform files** (`-d 12,4` etc.) need `avifdec --sato` / `-d 16` ([H-avifdec]; [AVIF]/CHANGELOG.md#L62-L86). Other decoders may only show the 12-bit base layer (inference). Avoid them.
 10. **JXL memory and time** rise sharply at e10, and with `-p` or `--progressive_dc`, because chunked encoding is disabled ([JXL]/doc/encode_effort.md).
+
+---
+
+## 7. Metric inputs (SSIMULACRA2, Butteraugli) and decoder outputs for comparison
+
+Additional source keys:
+- **[SSIM2]** https://github.com/cloudinary/ssimulacra2/blob/81feacf6a5b0bbd7ec11b4a881a4615033ab0b10/ (HEAD, 2025-05-05). Its `src/ssimulacra2_main.cc` differs from libjxl's only in includes and memory-manager plumbing (diff checked), and it builds against libjxl.
+- **[BA-old]** https://github.com/google/butteraugli/blob/71b18b636b9c7d1ae0c1d3730b85b3c127eb4511/ (HEAD, 2019-03-19).
+- **[H-ssimulacra2] [H-butteraugli]** usage output of `ssimulacra2` and `butteraugli_main` from the same official libjxl v0.13.0 static release as `cjxl`.
+- **[H-djpeg]** `djpeg -h` from the MozJPEG master build.
+- The libjxl tools are in [JXL] (`tools/ssimulacra2*.cc`, `tools/butteraugli_main.cc`).
+
+### 7.1 SSIMULACRA2 (`ssimulacra2 original distorted`, libjxl v0.13.0)
+- **Accepted inputs**: any format libjxl's `SetFromBytes` decodes, detected by signature ([JXL]/tools/ssimulacra2_main.cc#L89-L93; [JXL]/lib/extras/dec/decode.cc#L123-L180, #L240-L247). That covers PNG/APNG, JPEG, PPM/PGM/PAM/PFM, PGX, GIF, EXR and JXL. It is not limited to PNG, although the usage text says `original.png distorted.png` ([H-ssimulacra2]; [SSIM2]/README.md "Usage").
+- **Rejected inputs**: dimensions that differ ("Image size mismatch") and images smaller than 8×8 ([JXL]/tools/ssimulacra2_main.cc#L95-L102).
+- **Colour handling**:
+  - Both images are converted with the CMS to **linear sRGB** (gray stays gray), then to XYB ([JXL]/tools/ssimulacra2.cc#L479-L486; README "XYB color space", "Downscaling is done in linear color").
+  - Embedded ICC profiles are honoured ([JXL]/lib/extras/dec/jpg.cc#L261-L276). [EXP]: identical pixels tagged with a different ICC profile scored 91.79 instead of 100.
+  - Untagged inputs default to sRGB: `ColorHints` is empty, and for JPEG the reader falls back to sRGB ([JXL]/tools/ssimulacra2_main.cc#L89; [JXL]/lib/extras/dec/jpg.cc#L262-L275).
+- **Bit depth**: PNG is read as 8- or 16-bit (`bit_depth > 8 ? UINT16 : UINT8`, [JXL]/lib/extras/dec/apng.cc#L1013-L1020). The metric then runs on float images ([JXL]/tools/ssimulacra2.cc#L459-L486). So 16-bit PNG and PFM are valid intermediates.
+- **Alpha**: if the original has alpha, both images are blended over backgrounds 0.1 and 0.9 and the worse score is reported ([JXL]/tools/ssimulacra2_main.cc#L104-L120; [JXL]/tools/ssimulacra2.cc#L249-L258).
+- **Orientation is not applied**: the JPEG reader sets the orientation to identity ([JXL]/lib/extras/dec/jpg.cc#L297; [JXL]/lib/extras/dec/decode.cc#L133). [EXP]: a JPEG with only an Exif Orientation=6 tag added scored 100 against the untagged original.
+- [EXP]: scoring the original JPEG directly gave the same result (100) as scoring `djpeg -pnm` output of it. Feeding JPEG directly is possible, but the reference decode then depends on libjxl's JPEG reader.
+
+### 7.2 Butteraugli
+- **`butteraugli_main reference distorted` (libjxl v0.13.0, maintained in the libjxl tree)**:
+  - It uses the same `SetFromBytes` loader, so the same input formats as §7.1 ([JXL]/tools/butteraugli_main.cc#L64-L87). It exits on width or height mismatch (#L88-L97).
+  - "images get converted to linear sRGB for butteraugli. Images without attached profiles (such as ppm or pfm) are interpreted as nonlinear sRGB" ([H-butteraugli]; [JXL]/tools/butteraugli_main.cc#L155-L158).
+  - `--colorspace` gives a hint for untagged input, e.g. `RGB_D65_SRG_Rel_Lin` ([H-butteraugli]; #L64-L67).
+  - `--intensity_target` defaults to **80 nits** for SDR, or the file's intensity target for PQ/HLG ([JXL]/tools/butteraugli_main.cc#L103-L111).
+  - Output: the max-norm distance, a `--pnorm` (default 3) value, and optional `--distmap`/`--rawdistmap` ([JXL]/tools/butteraugli_main.cc#L118-L125; [H-butteraugli]).
+  - **Alpha**: it is called with `ignore_alpha=false`. If either image has alpha, the score is computed on black and on white backgrounds and the two are combined ([JXL]/lib/jxl/enc_comparator.cc#L98-L135).
+  - Orientation: same loader, so not applied (inference from §7.1).
+- **Legacy `google/butteraugli`**: accepts only PNG and JPEG ([BA-old]/butteraugli/butteraugli_main.cc#L365), as 8-bit RGB(A) ([BA-old]/butteraugli/butteraugli_main.cc#L16, #L43).
+  - It ignores embedded profiles and always applies the sRGB curve ("TODO: Figure out if it is a good idea to fetch the gamma from the image", #L396-L401).
+  - It overlays alpha on black and white (#L398-L420).
+  - The README calls it "a research tool more than a practical tool", tuned "roughly corresponding to jpeg qualities 90 to 95" ([BA-old]/README.md). **Prefer libjxl's `butteraugli_main`** (recommendation).
+
+### 7.3 Decoder outputs usable as metric inputs
+
+| Decoder | Pixel formats it can write | Depth | ICC in output | Orientation | Sources |
+|---|---|---|---|---|---|
+| `djxl` 0.13 | PNG, APNG, JPEG, PPM/PGM/PNM/PAM, PFM, PGX, EXR, NPY | `--bits_per_sample`: −1 by default for non-PNM formats (8-bit source → 8-bit PNG; >8-bit → 16-bit PNG); 0 (original depth) for PNM | PNG gets `iCCP` + `cICP`. `--color_space=` converts to a target space | **Applied** (`keep_orientation=false` by default; djxl has no CLI switch for it) | [H-djxl] L6-L14, L25-L34; [JXL]/lib/extras/dec/jxl.h#L41, jxl.cc#L217, #L645-L650; [EXP] (227×149 Orientation=6 source → 149×227 PNG with iCCP/cICP) |
+| `avifdec` 1.4.2 | PNG, JPEG (8-bit, lossy), Y4M | `-d 8\|16` (PNG only). [EXP]: a 10-bit AVIF became a 16-bit PNG by default | PNG gets `iCCP`, `eXIf` and XMP `iTXt` | **Applied** (`clap`/`irot`/`imir` since 1.4.0); no switch to disable it | [H-avifdec]; [AVIF]/apps/shared/avifpng.c#L749, #L808, #L831; [AVIF]/CHANGELOG.md#L77-L78; [EXP] (149×227) |
+| `djpeg` (MozJPEG master) | PPM/PGM (default), BMP, GIF, Targa; **no PNG** | 8-bit for 8-bit JPEG | **None in the image file**; `-icc FILE` extracts it separately | Not applied | [H-djpeg]; [EXP] |
+| `dwebp` 1.6.0 | PNG (default), PAM (RGBA), PPM, BMP, TIFF, PGM/YUV (raw YUV) | 8-bit | **None** (the writer has no ICC code; [EXP] PNG has only IHDR/IDAT/IEND, even with an ICCP chunk in the WebP) | Not applied (227×149 kept) | [H-dwebp]; [WEBP]/imageio/image_enc.c (no iCCP); [EXP] |
+
+### 7.4 Consequences for photo-bench (inferences from the facts above)
+1. **Orientation mismatch**:
+   - `djxl` and `avifdec` rotate Exif-oriented photos, while the metric tools read the original JPEG unrotated and exit on size mismatch (§7.1–7.3).
+   - When the dimensions happen to match (orientation 3 = 180°, or a square image), the comparison would silently be wrong.
+   - So: build the reference from the source JPEG with orientation applied. Pass it to the metric as a PNG, and apply the same transform to outputs from decoders that do not rotate (`djpeg`, `dwebp`).
+2. **ICC loss**:
+   - `dwebp` and `djpeg` outputs carry no profile, so the metrics treat them as sRGB.
+   - For non-sRGB sources (e.g. Adobe RGB), either attach the source ICC to the decoded PNG or convert all images, reference included, to sRGB before measuring. Otherwise the colour error is measured, not the compression error.
+3. **Use one lossless intermediate**: PNG, 16-bit where the decoded depth is >8 (`avifdec -d 16`, djxl −1), or PFM. Both metrics accept these, and convert internally to linear sRGB floats.
+4. **Alpha** is irrelevant for JPEG sources. Both tools only blend when an alpha channel is present.
