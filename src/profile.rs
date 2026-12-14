@@ -238,6 +238,18 @@ impl QualityProfile {
                 bail!("duplicate constraint id `{}`", constraint.id);
             }
         }
+        for metric in constraints
+            .iter()
+            .map(|constraint| constraint.metric.as_str())
+            .chain(weights.iter().map(|weight| weight.metric.as_str()))
+        {
+            if !matches!(
+                metric,
+                "ssimulacra2" | "butteraugli" | "butteraugli_max" | "butteraugli_pnorm"
+            ) {
+                bail!("unknown metric `{metric}`");
+            }
+        }
         let ids = unique_ids;
         for referenced in gate.referenced_constraints() {
             if !ids.contains(referenced) {
@@ -519,6 +531,22 @@ mod tests {
             r##"profile "bad" {
   constraint "same" metric="ssimulacra2" statistic="mean" op=">=" value=90.0
   constraint "same" metric="ssimulacra2" statistic="min" op=">=" value=80.0
+}"##,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unknown_metrics_are_rejected() {
+        let result = QualityProfile::parse(
+            r##"profile "bad" {
+  constraint "bad" metric="unknown" statistic="mean" op=">=" value=1.0
+}"##,
+        );
+        assert!(result.is_err());
+        let result = QualityProfile::parse(
+            r##"profile "bad" {
+  weight "unknown" statistic="mean" weight=1.0 low=0.0 high=1.0 direction="higher"
 }"##,
         );
         assert!(result.is_err());
