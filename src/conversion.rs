@@ -266,6 +266,18 @@ pub fn convert_collection(
                         previous_sha256: None,
                     });
                 }
+                let replaced_keys: Vec<String> = state
+                    .entries
+                    .iter()
+                    .filter(|(entry_key, entry)| {
+                        entry_key.as_str() != key.as_str()
+                            && same_file_path(&entry.output, &conversion.output)
+                    })
+                    .map(|(entry_key, _)| entry_key.clone())
+                    .collect();
+                for replaced_key in replaced_keys {
+                    state.entries.remove(&replaced_key);
+                }
                 state.entries.insert(
                     key.clone(),
                     ConversionStateEntry {
