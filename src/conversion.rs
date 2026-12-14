@@ -296,7 +296,7 @@ pub fn convert_collection(
             let staging = crate::pipeline::private_temp_dir()?
                 .join(format!("sidecar-{index}-{sidecar_name}"));
             if options.remove_gps {
-                copy_redacted_sidecar(&sidecar.path, &staging, tools)?;
+                copy_redacted_file(&sidecar.path, &staging, tools)?;
                 copy_file_times(&sidecar.path, &staging)?;
                 fs::set_permissions(&staging, fs::metadata(&sidecar.path)?.permissions())?;
             } else {
@@ -319,15 +319,17 @@ pub fn convert_collection(
             ensure_output_parent(output_root, &target)?;
             state.copied_unsupported.push(target.clone());
             write_conversion_state(&state_path, &state)?;
-            let is_xmp = file
-                .relative_path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("xmp"));
-            if options.remove_gps && is_xmp {
-                let staging = crate::pipeline::private_temp_dir()?
-                    .join(format!("unsupported-xmp-{}.xmp", copied_unsupported.len()));
-                copy_redacted_sidecar(&file.path, &staging, tools)?;
+            if options.remove_gps {
+                let extension = file
+                    .relative_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("bin");
+                let staging = crate::pipeline::private_temp_dir()?.join(format!(
+                    "unsupported-{}.{extension}",
+                    copied_unsupported.len()
+                ));
+                copy_redacted_file(&file.path, &staging, tools)?;
                 copy_file_times(&file.path, &staging)?;
                 fs::set_permissions(&staging, fs::metadata(&file.path)?.permissions())?;
                 copy_file_preserving_times(&staging, &target)?;
@@ -623,7 +625,7 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-fn copy_redacted_sidecar(source: &Path, destination: &Path, tools: &ToolPaths) -> Result<()> {
+fn copy_redacted_file(source: &Path, destination: &Path, tools: &ToolPaths) -> Result<()> {
     let result = Command::new(tools.get("exiftool")?)
         .arg("-o")
         .arg(destination)
@@ -634,7 +636,7 @@ fn copy_redacted_sidecar(source: &Path, destination: &Path, tools: &ToolPaths) -
         .context("running exiftool")?;
     if !result.status.success() || !destination.is_file() {
         bail!(
-            "sidecar GPS redaction failed for {}: {}{}",
+            "GPS redaction failed for {}: {}{}",
             source.display(),
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
