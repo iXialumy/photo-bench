@@ -26,6 +26,8 @@ struct ConversionState {
     codec: String,
     fidelity: String,
     settings: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    remove_gps: bool,
     entries: BTreeMap<String, ConversionStateEntry>,
 }
 
@@ -98,11 +100,13 @@ pub fn convert_collection(
             state.codec == winner.codec.to_string()
                 && state.fidelity == winner.fidelity.to_string()
                 && state.settings == winner.settings
+                && state.remove_gps == options.remove_gps
         })
         .unwrap_or_else(|| ConversionState {
             codec: winner.codec.to_string(),
             fidelity: winner.fidelity.to_string(),
             settings: winner.settings.clone(),
+            remove_gps: options.remove_gps,
             entries: BTreeMap::new(),
         });
     for image in &inventory.images {
@@ -359,7 +363,7 @@ fn copy_metadata(
         command.arg("-Orientation#=1");
     }
     if remove_gps {
-        command.arg("-gps:all=");
+        command.arg("-gps*=");
     }
     command.arg(output);
     let result = command.output().context("running exiftool")?;
@@ -711,7 +715,7 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td></tr>",
                 html_escape(&file.source.display().to_string()),
                 html_escape(&file.output.display().to_string()),
-                file.action,
+                html_escape(&file.action),
                 file.reduction_percent,
                 file.verification
             )
