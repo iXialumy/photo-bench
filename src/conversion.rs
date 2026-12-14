@@ -17,6 +17,8 @@ use std::process::Command;
 #[derive(Debug, Clone, Copy)]
 pub struct ConversionOptions {
     pub copy_unsupported: bool,
+    pub strict_metadata: bool,
+    pub remove_gps: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,10 +74,19 @@ pub fn convert_collection(
         },
         approximation: false,
     };
+    crate::codec::validate_settings(seed.codec, &seed.settings)?;
     let mut files = Vec::new();
     let mut expected_outputs = Vec::new();
     for image in &inventory.images {
-        let converted = convert_one(image, input_root, output_root, &seed, profile, tools)?;
+        let converted = convert_one(
+            image,
+            input_root,
+            output_root,
+            &seed,
+            profile,
+            tools,
+            options,
+        )?;
         expected_outputs.push(converted.output.clone());
         files.push(converted);
     }
@@ -127,6 +138,7 @@ fn convert_one(
     seed: &EncoderSeed,
     profile: &QualityProfile,
     tools: &ToolPaths,
+    options: ConversionOptions,
 ) -> Result<FileConversion> {
     let extension = codec_extension(seed.codec);
     let mut relative = image.relative_path.clone();
@@ -158,6 +170,7 @@ fn convert_one(
             .is_some_and(|required| reduction_bytes < required as i64);
     let action;
     let output_size;
+    let mut copy_warnings = Vec::new();
     if use_original {
         copy_file_preserving_times(
             &image.path,
@@ -173,11 +186,12 @@ fn convert_one(
         output_size = image.size_bytes;
     } else {
         fs::copy(&encoded, &final_output)?;
-        copy_metadata(
+        copy_warnings = copy_metadata(
             &image.path,
             &final_output,
             mode == EncoderInputMode::Direct,
             tools,
+            options.remove_gps,
         )?;
         copy_file_times(&image.path, &final_output)?;
         action = "converted";
@@ -195,12 +209,20 @@ fn convert_one(
         final_output.clone()
     };
     let verification = verify_output(image, &output_path, seed.codec, tools)?;
-    let metadata_warnings = metadata_warnings(
+    let mut metadata_warnings = metadata_warnings(
         &image.path,
         &output_path,
         mode == EncoderInputMode::Direct,
         tools,
     )?;
+    metadata_warnings.extend(copy_warnings);
+    if options.strict_metadata && !metadata_warnings.is_empty() {
+        bail!(
+            "strict metadata verification failed for {}: {}",
+            image.path.display(),
+            metadata_warnings.join(", ")
+        );
+    }
     let _ = fs::remove_dir_all(&workdir);
     Ok(FileConversion {
         source: input_root.join(&image.relative_path),
@@ -221,7 +243,8 @@ fn copy_metadata(
     output: &Path,
     direct_input: bool,
     tools: &ToolPaths,
-) -> Result<()> {
+    remove_gps: bool,
+) -> Result<Vec<String>> {
     let mut command = Command::new(tools.get("exiftool")?);
     command
         .arg("-overwrite_original")
@@ -230,6 +253,9 @@ fn copy_metadata(
         .arg("-all:all");
     if !direct_input {
         command.arg("-Orientation#=1");
+    }
+    if remove_gps {
+        command.arg("-gps:all=");
     }
     command.arg(output);
     let result = command.output().context("running exiftool")?;
@@ -241,7 +267,18 @@ fn copy_metadata(
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    Ok(())
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    if text.contains("weren't updated due to errors") {
+        Ok(vec![
+            "metadata restore incomplete or unsupported by output format".to_string(),
+        ])
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 fn metadata_warnings(

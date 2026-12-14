@@ -190,6 +190,13 @@ pub fn codec_schemas() -> Vec<CodecSchema> {
                     role: ParameterRole::Behavior,
                     user_overridable: true,
                 },
+                ParameterSchema {
+                    name: "container",
+                    parameter_type: ParameterType::Boolean,
+                    cli_flag: "--container",
+                    role: ParameterRole::Behavior,
+                    user_overridable: true,
+                },
             ],
         },
         CodecSchema {
@@ -323,6 +330,7 @@ fn add_jxl(seeds: &mut Vec<EncoderSeed>, fidelity: FidelityClass, resampling: &'
             fidelity,
             [
                 ("lossless_jpeg", Value::from(false)),
+                ("container", Value::from(true)),
                 ("distance", Value::from(distance)),
                 ("effort", Value::from(effort)),
                 ("resampling", Value::from(resampling)),
@@ -377,7 +385,10 @@ pub fn jpeg_xl_lossless_seed() -> EncoderSeed {
     EncoderSeed::new(
         CodecKind::Jxl,
         FidelityClass::SourceExact,
-        [("lossless_jpeg", Value::from(true))],
+        [
+            ("lossless_jpeg", Value::from(true)),
+            ("container", Value::from(true)),
+        ],
     )
 }
 
@@ -419,4 +430,41 @@ mod tests {
                 .any(|parameter| parameter.role == ParameterRole::Quality)
         }));
     }
+}
+
+pub fn validate_settings(codec: CodecKind, settings: &EncoderSettings) -> Result<()> {
+    let schema = codec_schemas()
+        .into_iter()
+        .find(|schema| schema.codec == codec)
+        .ok_or_else(|| anyhow::anyhow!("no schema for codec {codec}"))?;
+    for (name, value) in &settings.values {
+        let parameter = schema
+            .parameters
+            .iter()
+            .find(|parameter| parameter.name == name)
+            .ok_or_else(|| anyhow::anyhow!("unknown {codec} setting `{name}`"))?;
+        match (&parameter.parameter_type, value) {
+            (ParameterType::Float { min, max }, Value::Number(number)) => {
+                let value = number
+                    .as_f64()
+                    .ok_or_else(|| anyhow::anyhow!("{name} must be a float"))?;
+                if value < *min || value > *max {
+                    bail!("{codec}.{name} must be between {min} and {max}");
+                }
+            }
+            (ParameterType::Integer { min, max }, Value::Number(number)) => {
+                let value = number
+                    .as_i64()
+                    .ok_or_else(|| anyhow::anyhow!("{name} must be an integer"))?;
+                if value < *min || value > *max {
+                    bail!("{codec}.{name} must be between {min} and {max}");
+                }
+            }
+            (ParameterType::Boolean, Value::Bool(_)) => {}
+            (ParameterType::Enum { variants }, Value::String(value))
+                if variants.contains(value) => {}
+            _ => bail!("invalid value for {codec}.{name}: {value}"),
+        }
+    }
+    Ok(())
 }

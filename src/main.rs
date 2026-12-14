@@ -34,6 +34,12 @@ struct Cli {
     /// Copy unsupported files in the guided workflow
     #[arg(long)]
     copy_unsupported: bool,
+    /// Fail conversion on required-metadata loss
+    #[arg(long)]
+    strict_metadata: bool,
+    /// Remove GPS metadata from converted outputs
+    #[arg(long)]
+    remove_gps: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -84,6 +90,12 @@ enum Commands {
         /// Permit conversion with a different encoder version than the benchmark
         #[arg(long)]
         allow_tool_version_drift: bool,
+        /// Fail conversion on required-metadata loss
+        #[arg(long)]
+        strict_metadata: bool,
+        /// Remove GPS metadata from converted outputs
+        #[arg(long)]
+        remove_gps: bool,
     },
     /// Inspect quality profiles
     Profile {
@@ -153,6 +165,8 @@ fn run() -> Result<()> {
             profile,
             copy_unsupported,
             allow_tool_version_drift,
+            strict_metadata,
+            remove_gps,
         }) => run_convert_command(
             &paths,
             &input,
@@ -163,6 +177,8 @@ fn run() -> Result<()> {
             &profile,
             copy_unsupported,
             allow_tool_version_drift,
+            strict_metadata,
+            remove_gps,
         ),
         Some(Commands::Profile { action }) => run_profile(&paths, action),
         None => guided_workflow(
@@ -173,6 +189,8 @@ fn run() -> Result<()> {
             cli.codecs,
             &cli.profile,
             cli.copy_unsupported,
+            cli.strict_metadata,
+            cli.remove_gps,
         ),
     }
 }
@@ -522,6 +540,8 @@ fn convert_with_winner(
     winner: &AggregateEvaluation,
     profile_name: &str,
     copy_unsupported: bool,
+    strict_metadata: bool,
+    remove_gps: bool,
 ) -> Result<()> {
     let profile = load_profile(paths, profile_name)?;
     let tools = checked_tools(paths)?;
@@ -531,7 +551,11 @@ fn convert_with_winner(
         winner,
         &profile,
         &tools,
-        ConversionOptions { copy_unsupported },
+        ConversionOptions {
+            copy_unsupported,
+            strict_metadata,
+            remove_gps,
+        },
     )?;
     let report_dir = output.join("photo-bench-report");
     write_report_files(&report, &report_dir)?;
@@ -569,6 +593,8 @@ fn run_convert_command(
     profile_name: &str,
     copy_unsupported: bool,
     allow_tool_version_drift: bool,
+    strict_metadata: bool,
+    remove_gps: bool,
 ) -> Result<()> {
     let winner = if let Some(benchmark) = benchmark {
         winner_from_benchmark(&benchmark, paths, allow_tool_version_drift)?
@@ -582,6 +608,8 @@ fn run_convert_command(
         &winner,
         profile_name,
         copy_unsupported,
+        strict_metadata,
+        remove_gps,
     )
 }
 
@@ -593,6 +621,8 @@ fn guided_workflow(
     mut codecs: Vec<String>,
     profile: &str,
     copy_unsupported: bool,
+    strict_metadata: bool,
+    remove_gps: bool,
 ) -> Result<()> {
     let (Some(input), Some(output)) = (input, output) else {
         bail!("usage: photo-bench <input> <output> or photo-bench <command>; see --help");
@@ -632,7 +662,16 @@ fn guided_workflow(
         winner.fidelity,
         serde_json::to_string(&winner.settings).unwrap_or_default()
     );
-    convert_with_winner(paths, &input, &output, &winner, profile, copy_unsupported)
+    convert_with_winner(
+        paths,
+        &input,
+        &output,
+        &winner,
+        profile,
+        copy_unsupported,
+        strict_metadata,
+        remove_gps,
+    )
 }
 
 fn choose_interactively(

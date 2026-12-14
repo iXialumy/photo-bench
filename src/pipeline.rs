@@ -109,6 +109,9 @@ pub fn encode_image(
         CodecKind::Jxl => {
             let mut command = Command::new(tools.get("cjxl")?);
             command.arg(input).arg(output).arg("--num_threads=1");
+            if seed.settings.boolean("container") != Some(false) {
+                command.arg("--container=1");
+            }
             if seed.settings.boolean("lossless_jpeg") == Some(false) {
                 command.arg("--lossless_jpeg=0");
                 if let Some(distance) = seed.settings.number("distance") {
