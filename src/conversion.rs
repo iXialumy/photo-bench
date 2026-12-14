@@ -164,6 +164,10 @@ pub fn convert_collection(
             let target =
                 reassociated_sidecar_path(output_root, image, sidecar, &files[index].output);
             copy_file_preserving_times(&sidecar.path, &target)?;
+            if options.remove_gps {
+                remove_gps_metadata(&target, tools)?;
+                copy_file_times(&sidecar.path, &target)?;
+            }
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
         }
@@ -356,6 +360,24 @@ fn convert_one(
         metadata_warnings,
         verification,
     })
+}
+
+fn remove_gps_metadata(path: &Path, tools: &ToolPaths) -> Result<()> {
+    let result = Command::new(tools.get("exiftool")?)
+        .arg("-overwrite_original")
+        .arg("-gps*=")
+        .arg(path)
+        .output()
+        .context("running exiftool")?;
+    if !result.status.success() {
+        bail!(
+            "GPS removal failed for {}: {}{}",
+            path.display(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
 }
 
 fn copy_metadata(
@@ -747,11 +769,11 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
             "{},{},{},{},{},{:.3},{}\n",
             csv_escape(&file.source.display().to_string()),
             csv_escape(&file.output.display().to_string()),
-            file.action,
+            csv_escape(&file.action),
             file.source_size,
             file.output_size,
             file.reduction_percent,
-            file.verification
+            csv_escape(&file.verification)
         ));
     }
     fs::write(directory.join("conversion-report.csv"), csv)?;
@@ -765,7 +787,7 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
                 html_escape(&file.output.display().to_string()),
                 html_escape(&file.action),
                 file.reduction_percent,
-                file.verification
+                csv_escape(&file.verification)
             )
         })
         .collect::<String>();
@@ -780,7 +802,12 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
 }
 
 fn csv_escape(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
+    let escaped = value.replace('"', "\"\"");
+    if value.starts_with(['=', '+', '-', '@']) {
+        format!("\"'{escaped}\"")
+    } else {
+        format!("\"{escaped}\"")
+    }
 }
 
 fn html_escape(value: &str) -> String {
