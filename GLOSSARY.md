@@ -56,6 +56,10 @@ _Avoid_: preset, quality setting
 A comparison between one metric statistic and a configured threshold inside a **Quality profile**.
 _Avoid_: gate, rule
 
+**Fidelity requirement**:
+A required or preferred codec behavior inside a **Quality profile**, such as chroma subsampling or bit depth.
+_Avoid_: quality behavior, format setting
+
 **Quality score**:
 A weighted numeric score derived from enabled metrics inside a **Quality profile**.
 _Avoid_: weighted average

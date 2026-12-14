@@ -5,3 +5,5 @@ photo-bench quality profiles will support AND-combined metric constraints, boole
 Hard constraints remain necessary because weighted scores alone can hide unacceptable quality failures in individual images.
 
 Weighted metrics are normalized before weighting. Each weighted metric entry defines its direction and low/high anchors, which are linearly mapped to a common `0..100` scale. Raw metric values are never weighted directly across incompatible metric scales.
+
+Quality profiles also carry fidelity requirements for codec behavior such as chroma subsampling and bit depth. A required fidelity excludes codecs or configurations that cannot satisfy it; a preferred fidelity only flags the downgrade in analysis and reports.
