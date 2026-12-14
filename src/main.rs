@@ -595,6 +595,7 @@ fn convert_with_winner(
     remove_gps: bool,
 ) -> Result<()> {
     let profile = load_profile(paths, profile_name)?;
+    let config = AppConfig::load(paths)?;
     let required_encoders = std::collections::BTreeSet::from([encoder_tool_name(winner.codec)]);
     let tools = checked_tools(paths, &required_encoders)?;
     let report = convert_collection(
@@ -604,9 +605,9 @@ fn convert_with_winner(
         &profile,
         &tools,
         ConversionOptions {
-            copy_unsupported,
-            strict_metadata,
-            remove_gps,
+            copy_unsupported: copy_unsupported || config.general.copy_unsupported,
+            strict_metadata: strict_metadata || config.general.strict_metadata,
+            remove_gps: remove_gps || config.general.remove_gps,
         },
     )?;
     let report_dir = output.join("photo-bench-report");
@@ -650,7 +651,11 @@ fn run_convert_command(
     remove_gps: bool,
 ) -> Result<()> {
     let winner = if let Some(benchmark) = benchmark {
-        winner_from_benchmark(&benchmark, paths, allow_tool_version_drift)?
+        winner_from_benchmark(
+            &benchmark,
+            paths,
+            allow_tool_version_drift || AppConfig::load(paths)?.general.allow_tool_version_drift,
+        )?
     } else {
         explicit_winner(codec, settings)?
     };
