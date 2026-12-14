@@ -579,7 +579,7 @@ fn evaluate_group(
     }
 }
 
-fn fidelity_allowed(
+pub fn fidelity_allowed(
     profile: &QualityProfile,
     codec: CodecKind,
     fidelity: FidelityClass,

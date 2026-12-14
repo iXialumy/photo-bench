@@ -336,7 +336,8 @@ fn execute_benchmark(
     let profile = load_profile(paths, profile_name)?;
     let input = input.canonicalize()?;
     let inventory = scan_collection(&input)?;
-    let required_tools = benchmark_required_tools(&input, &config.codecs.allowlist, &inventory)?;
+    let required_tools =
+        benchmark_required_tools(&input, &config.codecs.allowlist, &inventory, &profile)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
@@ -531,6 +532,7 @@ fn benchmark_required_tools(
     input: &Path,
     codecs: &[String],
     inventory: &photo_bench::input::InputInventory,
+    profile: &photo_bench::profile::QualityProfile,
 ) -> Result<std::collections::BTreeSet<&'static str>> {
     let mut required = std::collections::BTreeSet::from(["ssimulacra2", "butteraugli_main"]);
     let has_alpha = inventory.images.iter().any(|image| image.has_alpha);
@@ -542,6 +544,7 @@ fn benchmark_required_tools(
         let codec = codec.parse::<photo_bench::codec::CodecKind>()?;
         if (has_alpha && codec == photo_bench::codec::CodecKind::MozJpeg)
             || (oversized_for_webp && codec == photo_bench::codec::CodecKind::WebP)
+            || !codec_has_benchmark_seed(codec, inventory, profile)
         {
             continue;
         }
@@ -552,6 +555,43 @@ fn benchmark_required_tools(
         required.insert("avifdec");
     }
     Ok(required)
+}
+
+fn codec_has_benchmark_seed(
+    codec: photo_bench::codec::CodecKind,
+    inventory: &photo_bench::input::InputInventory,
+    profile: &photo_bench::profile::QualityProfile,
+) -> bool {
+    let mut seeds = photo_bench::codec::default_encoder_seeds();
+    if inventory
+        .images
+        .iter()
+        .all(|image| image.chroma.as_deref() == Some("4:2:0"))
+    {
+        seeds.retain(|seed| seed.fidelity != photo_bench::codec::FidelityClass::FullChroma);
+    }
+    if codec == photo_bench::codec::CodecKind::Jxl
+        && inventory.images.iter().all(|image| {
+            image
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+                })
+        })
+    {
+        seeds.push(photo_bench::codec::jpeg_xl_lossless_seed());
+    }
+    seeds.iter().any(|seed| {
+        seed.codec == codec
+            && photo_bench::benchmark::fidelity_allowed(
+                profile,
+                seed.codec,
+                seed.fidelity,
+                &seed.settings.values,
+            )
+    })
 }
 
 fn conversion_required_tools(
