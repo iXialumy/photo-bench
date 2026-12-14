@@ -199,7 +199,8 @@ fn tiff_has_multiple_pages(path: &Path) -> bool {
     };
     let u16_at = |offset: u64| -> Option<u16> {
         let offset = usize::try_from(offset).ok()?;
-        let bytes = bytes.get(offset..offset + 2)?;
+        let end = offset.checked_add(2)?;
+        let bytes = bytes.get(offset..end)?;
         Some(if little {
             u16::from_le_bytes([bytes[0], bytes[1]])
         } else {
@@ -208,7 +209,8 @@ fn tiff_has_multiple_pages(path: &Path) -> bool {
     };
     let u32_at = |offset: u64| -> Option<u32> {
         let offset = usize::try_from(offset).ok()?;
-        let bytes = bytes.get(offset..offset + 4)?;
+        let end = offset.checked_add(4)?;
+        let bytes = bytes.get(offset..end)?;
         Some(if little {
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
         } else {
@@ -217,7 +219,8 @@ fn tiff_has_multiple_pages(path: &Path) -> bool {
     };
     let u64_at = |offset: u64| -> Option<u64> {
         let offset = usize::try_from(offset).ok()?;
-        let bytes = bytes.get(offset..offset + 8)?;
+        let end = offset.checked_add(8)?;
+        let bytes = bytes.get(offset..end)?;
         Some(if little {
             u64::from_le_bytes(bytes.try_into().ok()?)
         } else {
@@ -567,6 +570,19 @@ mod tests {
         assert!(tiff_has_multiple_pages(&path));
         let _ = fs::remove_file(path);
     }
+    #[test]
+    fn corrupt_bigtiff_offsets_do_not_panic() {
+        let mut bytes = vec![b'I', b'I', 43, 0, 8, 0, 0, 0];
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "photo-bench-corrupt-bigtiff-test-{}.tif",
+            std::process::id()
+        ));
+        fs::write(&path, bytes).unwrap();
+        assert!(!tiff_has_multiple_pages(&path));
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn duplicate_heavy_small_unique_set_is_exhaustive() {
         fn image(hash: &str) -> InputImage {
