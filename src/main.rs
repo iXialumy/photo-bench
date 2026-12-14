@@ -446,7 +446,9 @@ fn write_benchmark_summary(
                 "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{:.0}</td><td>{:.0}</td><td>{:.2}</td><td>{:.2}</td><td>{:.3}</td><td>{}</td></tr>",
                 evaluation.codec,
                 evaluation.fidelity,
-                serde_json::to_string(&evaluation.settings).unwrap_or_default(),
+                photo_bench::conversion::html_escape(
+                    &serde_json::to_string(&evaluation.settings).unwrap_or_default(),
+                ),
                 evaluation.average_output_size,
                 evaluation.average_encode_ms,
                 evaluation.ssimulacra2_mean,

@@ -1594,7 +1594,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-fn html_escape(value: &str) -> String {
+pub fn html_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
