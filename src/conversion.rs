@@ -426,6 +426,25 @@ fn convert_one(
         options.remove_gps,
     )?;
     metadata_warnings.extend(copy_warnings);
+    let interpretation_warnings: Vec<_> = metadata_warnings
+        .iter()
+        .filter(|warning| {
+            warning.contains("rientation")
+                || warning.contains("color profile")
+                || warning.contains("ProfileDescription")
+        })
+        .collect();
+    if !interpretation_warnings.is_empty() {
+        bail!(
+            "orientation or color metadata verification failed for {}: {}",
+            image.path.display(),
+            interpretation_warnings
+                .iter()
+                .map(|warning| warning.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if options.strict_metadata && !metadata_warnings.is_empty() {
         bail!(
             "strict metadata verification failed for {}: {}",
@@ -1055,7 +1074,7 @@ pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result
                 html_escape(&file.output.display().to_string()),
                 html_escape(&file.action),
                 file.reduction_percent,
-                csv_escape(&file.verification)
+                html_escape(&file.verification)
             )
         })
         .collect::<String>();
