@@ -359,6 +359,13 @@ fn execute_benchmark(
     }
     #[cfg(not(unix))]
     fs::create_dir_all(&private_dir)?;
+    let private_metadata = fs::symlink_metadata(&private_dir)?;
+    if private_metadata.file_type().is_symlink() || !private_metadata.is_dir() {
+        bail!(
+            "benchmark private directory is not a real directory: {}",
+            private_dir.display()
+        );
+    }
     let database_path = private_dir.join("photo-bench.sqlite3");
     if fs::symlink_metadata(&database_path)
         .ok()
