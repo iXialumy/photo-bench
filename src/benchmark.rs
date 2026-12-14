@@ -211,14 +211,17 @@ pub fn run_benchmark(
     let mut validation_evaluations =
         evaluate_configurations(&validation_measurements, Stage::Validation, profile);
 
-    let validation_refinements = choose_validation_refinements(
-        &validation_evaluations,
-        config
-            .benchmark
-            .refinement_budget
-            .saturating_sub(refinement_seeds.len()),
-    );
-    if !validation_refinements.is_empty() {
+    let mut remaining_refinements = config
+        .benchmark
+        .refinement_budget
+        .saturating_sub(refinement_seeds.len());
+    loop {
+        let validation_refinements =
+            choose_validation_refinements(&validation_evaluations, remaining_refinements);
+        if validation_refinements.is_empty() {
+            break;
+        }
+        remaining_refinements = remaining_refinements.saturating_sub(validation_refinements.len());
         let refined = evaluate_seeds(
             &validation_refinements,
             &validation,
@@ -232,6 +235,9 @@ pub fn run_benchmark(
         validation_measurements.extend(refined);
         validation_evaluations =
             evaluate_configurations(&validation_measurements, Stage::Validation, profile);
+        if remaining_refinements == 0 {
+            break;
+        }
     }
     measurements.extend(validation_measurements);
 
