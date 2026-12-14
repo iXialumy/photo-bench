@@ -266,18 +266,7 @@ pub fn convert_collection(
                         previous_sha256: None,
                     });
                 }
-                let replaced_keys: Vec<String> = state
-                    .entries
-                    .iter()
-                    .filter(|(entry_key, entry)| {
-                        entry_key.as_str() != key.as_str()
-                            && same_file_path(&entry.output, &conversion.output)
-                    })
-                    .map(|(entry_key, _)| entry_key.clone())
-                    .collect();
-                for replaced_key in replaced_keys {
-                    state.entries.remove(&replaced_key);
-                }
+                remove_state_records_for_path(&mut state, &conversion.output);
                 state.entries.insert(
                     key.clone(),
                     ConversionStateEntry {
@@ -328,14 +317,8 @@ pub fn convert_collection(
             } else {
                 copy_file_preserving_times(&sidecar.path, &staging)?;
             }
-            upsert_tracked_artifact(
-                &mut state.copied_sidecars,
-                TrackedArtifact {
-                    path: target.clone(),
-                    sha256: sha256_file(&staging)?,
-                    previous_sha256: None,
-                },
-            );
+            let artifact = replacement_artifact(&mut state, target.clone(), sha256_file(&staging)?);
+            state.copied_sidecars.push(artifact);
             write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&staging, &target)?;
             let _ = fs::remove_file(&staging);
@@ -368,14 +351,8 @@ pub fn convert_collection(
             } else {
                 copy_file_preserving_times(&file.path, &staging)?;
             }
-            upsert_tracked_artifact(
-                &mut state.copied_unsupported,
-                TrackedArtifact {
-                    path: target.clone(),
-                    sha256: sha256_file(&staging)?,
-                    previous_sha256: None,
-                },
-            );
+            let artifact = replacement_artifact(&mut state, target.clone(), sha256_file(&staging)?);
+            state.copied_unsupported.push(artifact);
             write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&staging, &target)?;
             let _ = fs::remove_file(&staging);
@@ -425,19 +402,36 @@ pub fn convert_collection(
     })
 }
 
-fn upsert_tracked_artifact(artifacts: &mut Vec<TrackedArtifact>, mut artifact: TrackedArtifact) {
-    if let Some(existing) = artifacts
-        .iter_mut()
-        .find(|existing| same_file_path(&existing.path, &artifact.path))
-    {
-        artifact.previous_sha256 = if existing.sha256 == artifact.sha256 {
-            existing.previous_sha256.clone()
-        } else {
-            Some(existing.sha256.clone())
-        };
-        *existing = artifact;
-    } else {
-        artifacts.push(artifact);
+fn remove_state_records_for_path(state: &mut ConversionState, path: &Path) {
+    state
+        .entries
+        .retain(|_, entry| !same_file_path(&entry.output, path));
+    state
+        .copied_sidecars
+        .retain(|artifact| !same_file_path(&artifact.path, path));
+    state
+        .copied_unsupported
+        .retain(|artifact| !same_file_path(&artifact.path, path));
+    state
+        .previous_artifacts
+        .retain(|artifact| !same_file_path(&artifact.path, path));
+}
+
+fn replacement_artifact(
+    state: &mut ConversionState,
+    path: PathBuf,
+    sha256: String,
+) -> TrackedArtifact {
+    let previous_sha256 = path
+        .is_file()
+        .then(|| sha256_file(&path).ok())
+        .flatten()
+        .filter(|hash| hash != &sha256);
+    remove_state_records_for_path(state, &path);
+    TrackedArtifact {
+        path,
+        sha256,
+        previous_sha256,
     }
 }
 
