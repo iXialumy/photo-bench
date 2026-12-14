@@ -295,10 +295,20 @@ fn convert_one(
     let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
     let encoded = workdir.join(format!("encoded.{extension}"));
     let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
-    let encoded_size = fs::metadata(&encoded)?.len();
+    let converted_staged = workdir.join(format!("staged-converted.{extension}"));
+    fs::copy(&encoded, &converted_staged)?;
+    let conversion_copy_warnings = copy_metadata(
+        &image.path,
+        &converted_staged,
+        mode == EncoderInputMode::Direct,
+        tools,
+        options.remove_gps,
+    )?;
+    copy_file_times(&image.path, &converted_staged)?;
+    let converted_size = fs::metadata(&converted_staged)?.len();
     let mut reduction_percent =
-        100.0 * (1.0 - encoded_size as f64 / image.size_bytes.max(1) as f64);
-    let reduction_bytes = image.size_bytes as i64 - encoded_size as i64;
+        100.0 * (1.0 - converted_size as f64 / image.size_bytes.max(1) as f64);
+    let reduction_bytes = image.size_bytes as i64 - converted_size as i64;
     let use_original = profile
         .size_reduction
         .percent
@@ -317,37 +327,28 @@ fn convert_one(
     } else {
         final_output.clone()
     };
-    let staged_output = workdir.join(format!(
-        "staged.{}",
-        output_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or(extension)
-    ));
+    let staged_output;
     let action;
     let output_size;
-    let mut copy_warnings = Vec::new();
+    let copy_warnings;
     if use_original {
+        staged_output = workdir.join(format!("staged-original.{source_extension}"));
         copy_file_preserving_times(&image.path, &staged_output)?;
-        if options.remove_gps {
-            copy_warnings = copy_metadata(&image.path, &staged_output, true, tools, true)?;
+        copy_warnings = if options.remove_gps {
+            let warnings = copy_metadata(&image.path, &staged_output, true, tools, true)?;
             copy_file_times(&image.path, &staged_output)?;
-        }
+            warnings
+        } else {
+            Vec::new()
+        };
         action = "copied-original";
         output_size = fs::metadata(&staged_output)?.len();
         reduction_percent = 0.0;
     } else {
-        fs::copy(&encoded, &staged_output)?;
-        copy_warnings = copy_metadata(
-            &image.path,
-            &staged_output,
-            mode == EncoderInputMode::Direct,
-            tools,
-            options.remove_gps,
-        )?;
-        copy_file_times(&image.path, &staged_output)?;
+        staged_output = converted_staged;
+        copy_warnings = conversion_copy_warnings;
         action = "converted";
-        output_size = encoded_size;
+        output_size = converted_size;
     }
     let verification = verify_output(image, &staged_output, seed.codec, tools)?;
     let mut metadata_warnings = metadata_warnings(
