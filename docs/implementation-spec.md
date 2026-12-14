@@ -1,5 +1,7 @@
 # Implementation Specification: photo-bench
 
+> Historical alignment input. This document is preserved as the original specification, but the ADRs in `docs/adr/` supersede it wherever they differ, including implementation language, codec set, profile format, sampling, fidelity rules, and tie-breaking behavior.
+
 **Project:** Automated perceptual image compression benchmark and bulk converter  
 **Target platform:** Linux  
 **Primary language:** Python 3.12+  
