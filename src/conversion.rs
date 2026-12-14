@@ -245,7 +245,8 @@ fn resume_conversion(
     let output_size = fs::metadata(&entry.output)?.len();
     let reduction_percent = 100.0 * (1.0 - output_size as f64 / image.size_bytes.max(1) as f64);
     let verification = verify_output(image, &entry.output, codec, tools)?;
-    let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct;
+    let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
+        || entry.action == "copied-original";
     let metadata_warnings =
         metadata_warnings(&image.path, &entry.output, direct_input, codec, tools)?;
     if options.strict_metadata && !metadata_warnings.is_empty() {
