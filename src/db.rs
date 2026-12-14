@@ -66,6 +66,17 @@ impl BenchmarkDatabase {
         Ok(self.connection.last_insert_rowid())
     }
 
+    pub fn latest_run(&self, input_root: &Path, workdir: &Path) -> Result<Option<i64>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM runs WHERE input_root = ?1 AND workdir = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = statement.query(params![
+            input_root.to_string_lossy(),
+            workdir.to_string_lossy()
+        ])?;
+        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+    }
+
     pub fn insert_measurements(
         &self,
         run_id: i64,

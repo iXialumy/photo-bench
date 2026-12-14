@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use photo_bench::benchmark::run_benchmark;
+use photo_bench::benchmark::{AggregateEvaluation, BenchmarkOutcome, run_benchmark};
 use photo_bench::config::{AppConfig, AppPaths};
 use photo_bench::conversion::{ConversionOptions, convert_collection, write_report_files};
 use photo_bench::db::BenchmarkDatabase;
@@ -9,7 +9,7 @@ use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::QualityProfile;
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -25,6 +25,15 @@ struct Cli {
     /// Choose the best codec automatically instead of asking interactively
     #[arg(long)]
     auto: bool,
+    /// Acceptable codecs for the guided workflow, comma-separated
+    #[arg(long, value_delimiter = ',')]
+    codecs: Vec<String>,
+    /// Quality profile for the guided workflow
+    #[arg(long, default_value = "default")]
+    profile: String,
+    /// Copy unsupported files in the guided workflow
+    #[arg(long)]
+    copy_unsupported: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -42,25 +51,21 @@ enum Commands {
         action: ConfigAction,
     },
     /// Scan an input collection and summarize supported files
-    Scan {
-        /// Input image collection
-        input: PathBuf,
-    },
+    Scan { input: PathBuf },
     /// Run codec benchmarking and print the recommendation
     Benchmark {
-        /// Input image collection
         input: PathBuf,
         /// Working directory for references, state, and measurements
         workdir: PathBuf,
-        /// Quality profile name or KDL file path
         #[arg(long, default_value = "default")]
         profile: String,
+        /// Acceptable codecs, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        codecs: Vec<String>,
     },
     /// Convert a collection using a benchmark winner or explicit codec settings
     Convert {
-        /// Input image collection
         input: PathBuf,
-        /// Output directory
         output: PathBuf,
         /// Benchmark workdir containing benchmark-summary.json
         #[arg(long)]
@@ -71,7 +76,6 @@ enum Commands {
         /// Codec settings as a JSON object when no benchmark summary is used
         #[arg(long)]
         settings: Option<String>,
-        /// Quality profile name or KDL file path
         #[arg(long, default_value = "default")]
         profile: String,
         /// Copy unsupported files instead of skipping and reporting them
@@ -131,7 +135,12 @@ fn run() -> Result<()> {
             input,
             workdir,
             profile,
-        }) => run_benchmark_command(&paths, &input, &workdir, &profile),
+            codecs,
+        }) => {
+            let outcome = execute_benchmark(&paths, &input, &workdir, &profile, codecs)?;
+            print_benchmark_outcome(&outcome);
+            Ok(())
+        }
         Some(Commands::Convert {
             input,
             output,
@@ -151,7 +160,15 @@ fn run() -> Result<()> {
             copy_unsupported,
         ),
         Some(Commands::Profile { action }) => run_profile(&paths, action),
-        None => guided_placeholder(cli.input, cli.output, cli.auto),
+        None => guided_workflow(
+            &paths,
+            cli.input,
+            cli.output,
+            cli.auto,
+            cli.codecs,
+            &cli.profile,
+            cli.copy_unsupported,
+        ),
     }
 }
 
@@ -201,10 +218,7 @@ fn run_tools(paths: &AppPaths, action: ToolsAction) -> Result<()> {
 
 fn run_config(paths: &AppPaths, action: ConfigAction) -> Result<()> {
     match action {
-        ConfigAction::Show => {
-            let config = AppConfig::load(paths)?;
-            println!("{}", toml::to_string_pretty(&config)?);
-        }
+        ConfigAction::Show => println!("{}", toml::to_string_pretty(&AppConfig::load(paths)?)?),
         ConfigAction::Init => {
             AppConfig::write_default(paths)?;
             let profile = paths.profiles_dir.join("default.kdl");
@@ -240,7 +254,7 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
     Ok(())
 }
 
-fn run_scan(input: &std::path::Path) -> Result<()> {
+fn run_scan(input: &Path) -> Result<()> {
     let inventory = scan_collection(input)?;
     println!("supported images: {}", inventory.images.len());
     println!("sidecars: {}", inventory.sidecars.len());
@@ -251,32 +265,73 @@ fn run_scan(input: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn run_benchmark_command(
-    paths: &AppPaths,
-    input: &std::path::Path,
-    workdir: &std::path::Path,
-    profile_name: &str,
-) -> Result<()> {
-    let config = AppConfig::load(paths)?;
-    let profile = load_profile(paths, profile_name)?;
-    let statuses = detect_tools(paths);
-    let missing = missing_tools(&statuses);
-    if !missing.is_empty() {
-        bail!(
-            "missing tools: {}; run `photo-bench tools install`",
-            missing.join(", ")
-        );
+fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> {
+    let profile_path = if Path::new(profile_name).is_file() {
+        PathBuf::from(profile_name)
+    } else {
+        paths.profiles_dir.join(format!("{profile_name}.kdl"))
+    };
+    if profile_path.is_file() {
+        QualityProfile::load(&profile_path)
+    } else if profile_name == "default" {
+        QualityProfile::parse(QualityProfile::default_text())
+    } else {
+        bail!("quality profile {} not found", profile_path.display());
     }
-    let tools = ToolPaths::from_statuses(&statuses);
-    let outcome = run_benchmark(input, workdir, &config, &profile, &tools)?;
+}
+
+fn execute_benchmark(
+    paths: &AppPaths,
+    input: &Path,
+    workdir: &Path,
+    profile_name: &str,
+    codecs: Vec<String>,
+) -> Result<BenchmarkOutcome> {
+    let mut config = AppConfig::load(paths)?;
+    if !codecs.is_empty() {
+        config.codecs.allowlist = codecs;
+    }
+    let profile = load_profile(paths, profile_name)?;
+    let tools = checked_tools(paths)?;
     let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
+    let cached = database
+        .latest_run(input, workdir)?
+        .map(|run_id| database.load_measurements(run_id))
+        .transpose()?
+        .unwrap_or_default();
+    let cached_keys: std::collections::HashSet<_> = cached.iter().map(measurement_key).collect();
+    let outcome = run_benchmark(input, workdir, &config, &profile, &tools, &cached)?;
     let run_id = database.insert_run(
         input,
         workdir,
         &profile.name,
         &serde_json::to_string(&profile)?,
     )?;
-    database.insert_measurements(run_id, &outcome.measurements)?;
+    let new_measurements: Vec<_> = outcome
+        .measurements
+        .iter()
+        .filter(|measurement| !cached_keys.contains(&measurement_key(measurement)))
+        .cloned()
+        .collect();
+    database.insert_measurements(run_id, &new_measurements)?;
+    write_benchmark_summary(workdir, &outcome)?;
+    Ok(outcome)
+}
+
+fn measurement_key(measurement: &photo_bench::benchmark::VariantMeasurement) -> String {
+    format!(
+        "{}:{:?}:{}:{}:{}:{}",
+        measurement.image_sha256,
+        measurement.stage,
+        measurement.codec,
+        measurement.fidelity,
+        serde_json::to_string(&measurement.settings).unwrap_or_default(),
+        measurement.error.is_none()
+    )
+}
+
+fn write_benchmark_summary(workdir: &Path, outcome: &BenchmarkOutcome) -> Result<()> {
+    std::fs::create_dir_all(workdir)?;
     std::fs::write(
         workdir.join("benchmark-summary.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -286,6 +341,28 @@ fn run_benchmark_command(
             "exhaustive": outcome.exhaustive,
         }))?,
     )?;
+    let mut csv = String::from(
+        "codec,fidelity,settings,average_output_size,average_encode_ms,ssim_mean,ssim_p05,butteraugli_max,passes\n",
+    );
+    for evaluation in &outcome.validation_evaluations {
+        csv.push_str(&format!(
+            "{},{},\"{}\",{:.0},{:.0},{:.3},{:.3},{:.4},{}\n",
+            evaluation.codec,
+            evaluation.fidelity,
+            serde_json::to_string(&evaluation.settings)?.replace('"', "\"\""),
+            evaluation.average_output_size,
+            evaluation.average_encode_ms,
+            evaluation.ssimulacra2_mean,
+            evaluation.ssimulacra2_p05,
+            evaluation.butteraugli_max,
+            evaluation.passes
+        ));
+    }
+    std::fs::write(workdir.join("benchmark-report.csv"), csv)?;
+    Ok(())
+}
+
+fn print_benchmark_outcome(outcome: &BenchmarkOutcome) {
     println!("measurements: {}", outcome.measurements.len());
     println!("exhaustive: {}", outcome.exhaustive);
     println!(
@@ -304,78 +381,19 @@ fn run_benchmark_command(
             evaluation.passes
         );
     }
-    match outcome.winner {
+    match &outcome.winner {
         Some(winner) => println!(
             "winner: {} {} size={:.0} settings={}",
             winner.codec,
             winner.fidelity,
             winner.average_output_size,
-            serde_json::to_string(&winner.settings)?
+            serde_json::to_string(&winner.settings).unwrap_or_default()
         ),
         None => println!("winner: none (no configuration passed validation)"),
     }
-    Ok(())
 }
 
-fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> {
-    let profile_path = if std::path::Path::new(profile_name).is_file() {
-        PathBuf::from(profile_name)
-    } else {
-        paths.profiles_dir.join(format!("{profile_name}.kdl"))
-    };
-    if profile_path.is_file() {
-        QualityProfile::load(&profile_path)
-    } else if profile_name == "default" {
-        QualityProfile::parse(QualityProfile::default_text())
-    } else {
-        bail!("quality profile {} not found", profile_path.display());
-    }
-}
-
-fn run_convert_command(
-    paths: &AppPaths,
-    input: &std::path::Path,
-    output: &std::path::Path,
-    benchmark: Option<PathBuf>,
-    codec: Option<String>,
-    settings: Option<String>,
-    profile_name: &str,
-    copy_unsupported: bool,
-) -> Result<()> {
-    let profile = load_profile(paths, profile_name)?;
-    let winner = if let Some(benchmark) = benchmark {
-        let summary: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
-            benchmark.join("benchmark-summary.json"),
-        )?)?;
-        serde_json::from_value(
-            summary
-                .get("winner")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("benchmark summary has no winner"))?,
-        )?
-    } else {
-        let codec: photo_bench::codec::CodecKind = codec
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("pass --benchmark or --codec"))?
-            .parse()?;
-        let settings: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(settings.as_deref().unwrap_or("{}"))?;
-        photo_bench::benchmark::AggregateEvaluation {
-            codec,
-            fidelity: photo_bench::codec::FidelityClass::FullChroma,
-            settings,
-            image_count: 0,
-            error_count: 0,
-            average_output_size: 0.0,
-            total_output_size: 0,
-            average_encode_ms: 0.0,
-            ssimulacra2_mean: 0.0,
-            ssimulacra2_p05: 0.0,
-            butteraugli_max: 0.0,
-            butteraugli_pnorm_mean: 0.0,
-            passes: true,
-        }
-    };
+fn checked_tools(paths: &AppPaths) -> Result<ToolPaths> {
     let statuses = detect_tools(paths);
     let missing = missing_tools(&statuses);
     if !missing.is_empty() {
@@ -384,11 +402,60 @@ fn run_convert_command(
             missing.join(", ")
         );
     }
-    let tools = ToolPaths::from_statuses(&statuses);
+    Ok(ToolPaths::from_statuses(&statuses))
+}
+
+fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<AggregateEvaluation> {
+    let codec: photo_bench::codec::CodecKind = codec
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("pass --benchmark or --codec"))?
+        .parse()?;
+    let settings: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(settings.as_deref().unwrap_or("{}"))?;
+    Ok(AggregateEvaluation {
+        codec,
+        fidelity: photo_bench::codec::FidelityClass::FullChroma,
+        settings,
+        image_count: 0,
+        error_count: 0,
+        average_output_size: 0.0,
+        total_output_size: 0,
+        average_encode_ms: 0.0,
+        ssimulacra2_mean: 0.0,
+        ssimulacra2_p05: 0.0,
+        butteraugli_max: 0.0,
+        butteraugli_pnorm_mean: 0.0,
+        passes: true,
+    })
+}
+
+fn winner_from_benchmark(path: &Path) -> Result<AggregateEvaluation> {
+    let summary: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        path.join("benchmark-summary.json"),
+    )?)?;
+    serde_json::from_value(
+        summary
+            .get("winner")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("benchmark summary has no winner"))?,
+    )
+    .map_err(Into::into)
+}
+
+fn convert_with_winner(
+    paths: &AppPaths,
+    input: &Path,
+    output: &Path,
+    winner: &AggregateEvaluation,
+    profile_name: &str,
+    copy_unsupported: bool,
+) -> Result<()> {
+    let profile = load_profile(paths, profile_name)?;
+    let tools = checked_tools(paths)?;
     let report = convert_collection(
         input,
         output,
-        &winner,
+        winner,
         &profile,
         &tools,
         ConversionOptions { copy_unsupported },
@@ -419,14 +486,128 @@ fn run_convert_command(
     Ok(())
 }
 
-fn guided_placeholder(input: Option<PathBuf>, output: Option<PathBuf>, auto: bool) -> Result<()> {
-    match (input, output) {
-        (Some(input), Some(output)) => bail!(
-            "guided workflow implementation is in progress for {} -> {} (auto={})",
-            input.display(),
-            output.display(),
-            auto
-        ),
-        _ => bail!("usage: photo-bench <input> <output> or photo-bench <command>; see --help"),
+fn run_convert_command(
+    paths: &AppPaths,
+    input: &Path,
+    output: &Path,
+    benchmark: Option<PathBuf>,
+    codec: Option<String>,
+    settings: Option<String>,
+    profile_name: &str,
+    copy_unsupported: bool,
+) -> Result<()> {
+    let winner = if let Some(benchmark) = benchmark {
+        winner_from_benchmark(&benchmark)?
+    } else {
+        explicit_winner(codec, settings)?
+    };
+    convert_with_winner(
+        paths,
+        input,
+        output,
+        &winner,
+        profile_name,
+        copy_unsupported,
+    )
+}
+
+fn guided_workflow(
+    paths: &AppPaths,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    auto: bool,
+    mut codecs: Vec<String>,
+    profile: &str,
+    copy_unsupported: bool,
+) -> Result<()> {
+    let (Some(input), Some(output)) = (input, output) else {
+        bail!("usage: photo-bench <input> <output> or photo-bench <command>; see --help");
+    };
+    run_scan(&input)?;
+    if codecs.is_empty() {
+        codecs = AppConfig::load(paths)?.codecs.allowlist;
     }
+    if !auto {
+        print!("acceptable codecs [{}]: ", codecs.join(","));
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim();
+        if !answer.is_empty() {
+            codecs = answer
+                .split(',')
+                .map(|codec| codec.trim().to_string())
+                .collect();
+        }
+    }
+    let workdir = benchmark_workdir_for_output(&output);
+    println!("benchmark workdir: {}", workdir.display());
+    let outcome = execute_benchmark(paths, &input, &workdir, profile, codecs)?;
+    print_benchmark_outcome(&outcome);
+    let Some(automatic_winner) = outcome.winner.clone() else {
+        bail!("no codec configuration passed validation");
+    };
+    let winner = if auto {
+        automatic_winner
+    } else {
+        choose_interactively(&outcome, automatic_winner)?
+    };
+    println!(
+        "selected: {} {} settings={}",
+        winner.codec,
+        winner.fidelity,
+        serde_json::to_string(&winner.settings).unwrap_or_default()
+    );
+    convert_with_winner(paths, &input, &output, &winner, profile, copy_unsupported)
+}
+
+fn choose_interactively(
+    outcome: &BenchmarkOutcome,
+    automatic_winner: AggregateEvaluation,
+) -> Result<AggregateEvaluation> {
+    let passing: Vec<_> = outcome
+        .validation_evaluations
+        .iter()
+        .filter(|evaluation| evaluation.passes)
+        .collect();
+    println!("passing candidates:");
+    for (index, evaluation) in passing.iter().enumerate() {
+        println!(
+            "  {}. {} {} size={:.0} encode-ms={:.0} ssim-p05={:.2} butter-max={:.3}",
+            index + 1,
+            evaluation.codec,
+            evaluation.fidelity,
+            evaluation.average_output_size,
+            evaluation.average_encode_ms,
+            evaluation.ssimulacra2_p05,
+            evaluation.butteraugli_max
+        );
+    }
+    print!("choose candidate [automatic winner]: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Ok(automatic_winner);
+    }
+    let index: usize = answer
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid candidate number"))?;
+    passing
+        .get(index.saturating_sub(1))
+        .filter(|_| index > 0)
+        .map(|evaluation| (*evaluation).clone())
+        .ok_or_else(|| anyhow::anyhow!("candidate number out of range"))
+}
+
+fn benchmark_workdir_for_output(output: &Path) -> PathBuf {
+    let name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "photo-bench-output".to_string());
+    output
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{name}.photo-bench"))
 }

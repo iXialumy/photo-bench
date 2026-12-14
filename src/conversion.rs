@@ -487,11 +487,12 @@ fn unexpected_files(output_root: &Path, expected: &[PathBuf]) -> Result<Vec<Path
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry
-            .path()
-            .components()
-            .any(|component| component.as_os_str() == ".photo-bench-tmp")
-        {
+        if entry.path().components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(".photo-bench-tmp" | "photo-bench-report")
+            )
+        }) {
             continue;
         }
         let canonical = entry.path().canonicalize()?;

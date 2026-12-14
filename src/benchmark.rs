@@ -72,6 +72,7 @@ pub fn run_benchmark(
     config: &AppConfig,
     profile: &QualityProfile,
     tools: &ToolPaths,
+    cached: &[VariantMeasurement],
 ) -> Result<BenchmarkOutcome> {
     fs::create_dir_all(workdir)?;
     let inventory = scan_collection(input_root)?;
@@ -98,15 +99,17 @@ pub fn run_benchmark(
     {
         seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
     }
-    if inventory.images.iter().all(|image| {
-        image
-            .path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
-            })
-    }) {
+    if seeds.iter().any(|seed| seed.codec == CodecKind::Jxl)
+        && inventory.images.iter().all(|image| {
+            image
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+                })
+        })
+    {
         seeds.push(crate::codec::jpeg_xl_lossless_seed());
     }
 
@@ -117,6 +120,7 @@ pub fn run_benchmark(
         &references,
         workdir,
         tools,
+        cached,
     )?;
     let mut screening_evaluations =
         evaluate_configurations(&measurements, Stage::Screening, profile);
@@ -131,6 +135,7 @@ pub fn run_benchmark(
             &references,
             workdir,
             tools,
+            cached,
         )?;
         measurements.extend(refined);
         screening_evaluations = evaluate_configurations(&measurements, Stage::Screening, profile);
@@ -144,6 +149,7 @@ pub fn run_benchmark(
         &references,
         workdir,
         tools,
+        cached,
     )?;
     let mut validation_evaluations =
         evaluate_configurations(&validation_measurements, Stage::Validation, profile);
@@ -160,6 +166,7 @@ pub fn run_benchmark(
             &references,
             workdir,
             tools,
+            cached,
         )?;
         validation_measurements.extend(refined);
         validation_evaluations =
@@ -219,23 +226,38 @@ fn evaluate_seeds(
     references: &HashMap<String, PathBuf>,
     workdir: &Path,
     tools: &ToolPaths,
+    cached: &[VariantMeasurement],
 ) -> Result<Vec<VariantMeasurement>> {
-    let tasks: Vec<_> = seeds
-        .iter()
-        .flat_map(|seed| {
-            images
-                .iter()
-                .map(move |image| (seed.clone(), image.clone()))
-        })
-        .collect();
+    let mut reused = Vec::new();
+    let mut tasks = Vec::new();
+    for seed in seeds {
+        for image in images {
+            let settings_json = serde_json::to_string(&seed.settings.values).unwrap_or_default();
+            if let Some(found) = cached.iter().find(|measurement| {
+                measurement.stage == stage
+                    && measurement.codec == seed.codec
+                    && measurement.fidelity == seed.fidelity
+                    && measurement.image_sha256 == image.sha256
+                    && serde_json::to_string(&measurement.settings).unwrap_or_default()
+                        == settings_json
+                    && measurement.error.is_none()
+            }) {
+                reused.push(found.clone());
+            } else {
+                tasks.push((seed.clone(), image.clone()));
+            }
+        }
+    }
     let stage_dir = workdir.join(match stage {
         Stage::Screening => "screening",
         Stage::Validation => "validation",
     });
-    Ok(tasks
+    let mut measured: Vec<_> = tasks
         .par_iter()
         .map(|(seed, image)| evaluate_one(seed, image, stage, references, &stage_dir, tools))
-        .collect())
+        .collect();
+    measured.extend(reused);
+    Ok(measured)
 }
 
 fn evaluate_one(
