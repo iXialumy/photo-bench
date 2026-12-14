@@ -328,7 +328,17 @@ fn execute_benchmark(
         config.codecs.allowlist = codecs;
     }
     let profile = load_profile(paths, profile_name)?;
-    let statuses = checked_tool_statuses(paths)?;
+    let required_encoders = config
+        .codecs
+        .allowlist
+        .iter()
+        .map(|codec| {
+            codec
+                .parse::<photo_bench::codec::CodecKind>()
+                .map(|codec| encoder_tool_name(codec))
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let statuses = checked_tool_statuses(paths, &required_encoders)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses)?;
     let database = BenchmarkDatabase::open(&workdir.join("photo-bench.sqlite3"))?;
@@ -470,9 +480,15 @@ fn print_benchmark_outcome(outcome: &BenchmarkOutcome) {
     }
 }
 
-fn checked_tool_statuses(paths: &AppPaths) -> Result<Vec<photo_bench::tools::ToolStatus>> {
+fn checked_tool_statuses(
+    paths: &AppPaths,
+    required_encoders: &std::collections::BTreeSet<&str>,
+) -> Result<Vec<photo_bench::tools::ToolStatus>> {
     let statuses = detect_tools(paths);
-    let missing = missing_tools(&statuses);
+    let missing: Vec<_> = missing_tools(&statuses)
+        .into_iter()
+        .filter(|tool| required_encoders.contains(tool.as_str()) || !is_encoder_tool(tool))
+        .collect();
     if !missing.is_empty() {
         bail!(
             "missing tools: {}; run `photo-bench tools install`",
@@ -482,8 +498,18 @@ fn checked_tool_statuses(paths: &AppPaths) -> Result<Vec<photo_bench::tools::Too
     Ok(statuses)
 }
 
-fn checked_tools(paths: &AppPaths) -> Result<ToolPaths> {
-    Ok(ToolPaths::from_statuses(&checked_tool_statuses(paths)?))
+fn is_encoder_tool(tool: &str) -> bool {
+    matches!(tool, "cjxl" | "avifenc" | "cwebp" | "cjpeg")
+}
+
+fn checked_tools(
+    paths: &AppPaths,
+    required_encoders: &std::collections::BTreeSet<&str>,
+) -> Result<ToolPaths> {
+    Ok(ToolPaths::from_statuses(&checked_tool_statuses(
+        paths,
+        required_encoders,
+    )?))
 }
 
 fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<AggregateEvaluation> {
@@ -569,7 +595,8 @@ fn convert_with_winner(
     remove_gps: bool,
 ) -> Result<()> {
     let profile = load_profile(paths, profile_name)?;
-    let tools = checked_tools(paths)?;
+    let required_encoders = std::collections::BTreeSet::from([encoder_tool_name(winner.codec)]);
+    let tools = checked_tools(paths, &required_encoders)?;
     let report = convert_collection(
         input,
         output,
