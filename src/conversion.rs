@@ -1694,7 +1694,11 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
 
 fn csv_escape(value: &str) -> String {
     let escaped = value.replace('"', "\"\"");
-    if value.starts_with(['=', '+', '-', '@']) {
+    let formula = value
+        .chars()
+        .find(|character| !character.is_whitespace() && !character.is_control())
+        .is_some_and(|character| matches!(character, '=' | '+' | '-' | '@'));
+    if formula {
         format!("\"'{escaped}\"")
     } else {
         format!("\"{escaped}\"")
@@ -1720,6 +1724,12 @@ mod tests {
         let srgb = ColorProfile::new_srgb().encode().unwrap();
         assert!(icc_profiles_equivalent(&adobe, &adobe_roundtrip));
         assert!(!icc_profiles_equivalent(&adobe, &srgb));
+    }
+
+    #[test]
+    fn csv_blocks_formula_after_leading_controls() {
+        assert_eq!(csv_escape(" \t=cmd"), "\"' \t=cmd\"");
+        assert_eq!(csv_escape("plain"), "\"plain\"");
     }
 
     #[test]
