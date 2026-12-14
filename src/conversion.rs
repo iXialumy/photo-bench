@@ -257,7 +257,8 @@ fn resume_conversion(
     let output_size = fs::metadata(&entry.output)?.len();
     let reduction_percent = 100.0 * (1.0 - output_size as f64 / image.size_bytes.max(1) as f64);
     let verification = verify_output(image, &entry.output, codec, tools)?;
-    let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
+    let direct_input = (encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
+        && codec != CodecKind::Avif)
         || entry.action == "copied-original";
     let metadata_warnings = metadata_warnings(
         &image.path,
@@ -321,7 +322,7 @@ fn convert_one(
     let conversion_copy_warnings = copy_metadata(
         &image.path,
         &converted_staged,
-        mode == EncoderInputMode::Direct,
+        mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif,
         tools,
         options.remove_gps,
     )?;
@@ -375,7 +376,7 @@ fn convert_one(
     let mut metadata_warnings = metadata_warnings(
         &image.path,
         &staged_output,
-        mode == EncoderInputMode::Direct || use_original,
+        (mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif) || use_original,
         seed.codec,
         tools,
         options.remove_gps,
