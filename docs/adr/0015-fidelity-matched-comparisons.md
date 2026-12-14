@@ -5,3 +5,5 @@ photo-bench will keep best-fidelity and fidelity-matched benchmark views separat
 The recommender must not mix unmatched fidelity variants when declaring a codec winner. Best-fidelity results may still be reported separately so users can see the cost or benefit of the fidelity requirement itself.
 
 Fidelity matching uses behavior classes rather than claims of exact implementation equivalence. When a codec cannot implement a class literally, it uses its closest supported behavior and the report explicitly flags the approximation.
+
+Initially, chroma behavior is the only fidelity dimension that creates separate comparison views. Bit depth is recorded, configurable, and flagged in reports, but it does not create additional comparison views.
