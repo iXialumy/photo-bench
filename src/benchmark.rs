@@ -169,7 +169,6 @@ pub fn run_benchmark(
         &screening,
         Stage::Screening,
         &references,
-        workdir,
         tools,
         cached,
         sink,
@@ -185,7 +184,6 @@ pub fn run_benchmark(
             &screening,
             Stage::Screening,
             &references,
-            workdir,
             tools,
             cached,
             sink,
@@ -220,7 +218,6 @@ pub fn run_benchmark(
             &validation,
             Stage::Validation,
             &references,
-            workdir,
             tools,
             cached,
             sink,
@@ -245,7 +242,6 @@ pub fn run_benchmark(
             &validation,
             Stage::Validation,
             &references,
-            workdir,
             tools,
             cached,
             sink,
@@ -308,7 +304,6 @@ fn evaluate_seeds(
     images: &[InputImage],
     stage: Stage,
     references: &HashMap<String, PathBuf>,
-    workdir: &Path,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
@@ -334,10 +329,6 @@ fn evaluate_seeds(
             }
         }
     }
-    let stage_dir = workdir.join(match stage {
-        Stage::Screening => "screening",
-        Stage::Validation => "validation",
-    });
     let progress = ProgressBar::new(tasks.len() as u64);
     progress.set_message(match stage {
         Stage::Screening => "screening encodes",
@@ -346,7 +337,7 @@ fn evaluate_seeds(
     let mut measured: Vec<_> = tasks
         .par_iter()
         .map(|(seed, image)| {
-            let result = evaluate_one(seed, image, stage, references, &stage_dir, tools);
+            let result = evaluate_one(seed, image, stage, references, tools);
             if let Some(sink) = sink {
                 sink(&result);
             }
@@ -364,7 +355,6 @@ fn evaluate_one(
     image: &InputImage,
     stage: Stage,
     references: &HashMap<String, PathBuf>,
-    stage_dir: &Path,
     tools: &ToolPaths,
 ) -> VariantMeasurement {
     let base = VariantMeasurement {
@@ -382,7 +372,7 @@ fn evaluate_one(
         butteraugli_pnorm: f64::NAN,
         error: None,
     };
-    match evaluate_one_inner(seed, image, stage, references, stage_dir, tools) {
+    match evaluate_one_inner(seed, image, stage, references, tools) {
         Ok((encode_ms, output_size, metrics)) => VariantMeasurement {
             encode_ms,
             output_size,
@@ -403,11 +393,10 @@ fn evaluate_one_inner(
     image: &InputImage,
     _stage: Stage,
     references: &HashMap<String, PathBuf>,
-    stage_dir: &Path,
     tools: &ToolPaths,
 ) -> Result<(u64, u64, crate::metrics::MetricValues)> {
     let variant_id = variant_id(seed, image);
-    let variant_dir = stage_dir.join(&variant_id);
+    let variant_dir = crate::pipeline::private_temp_dir()?.join(&variant_id);
     fs::create_dir_all(&variant_dir)?;
     let result = (|| {
         let mode = encoder_input_mode(seed.codec, &image.path);
