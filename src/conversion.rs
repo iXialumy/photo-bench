@@ -1,0 +1,598 @@
+use crate::benchmark::AggregateEvaluation;
+use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
+use crate::input::{InputImage, UnsupportedFile, scan_collection};
+use crate::pipeline::{
+    EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
+    prepare_intermediate,
+};
+use crate::profile::QualityProfile;
+use anyhow::{Context, Result, bail};
+use image::ImageDecoder;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConversionOptions {
+    pub copy_unsupported: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileConversion {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub codec: String,
+    pub action: String,
+    pub source_size: u64,
+    pub output_size: u64,
+    pub reduction_percent: f64,
+    pub encode_ms: u64,
+    pub metadata_warnings: Vec<String>,
+    pub verification: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversionReport {
+    pub input_root: PathBuf,
+    pub output_root: PathBuf,
+    pub codec: String,
+    pub settings: BTreeMap<String, serde_json::Value>,
+    pub files: Vec<FileConversion>,
+    pub copied_sidecars: Vec<PathBuf>,
+    pub copied_unsupported: Vec<PathBuf>,
+    pub skipped_unsupported: Vec<PathBuf>,
+    pub source_hashes_stable: bool,
+    pub unexpected_output_files: Vec<PathBuf>,
+}
+
+pub fn convert_collection(
+    input_root: &Path,
+    output_root: &Path,
+    winner: &AggregateEvaluation,
+    profile: &QualityProfile,
+    tools: &ToolPaths,
+    options: ConversionOptions,
+) -> Result<ConversionReport> {
+    if input_root == output_root {
+        bail!("input and output directories must be different");
+    }
+    let inventory = scan_collection(input_root)?;
+    if inventory.images.is_empty() {
+        bail!("no supported input images found");
+    }
+    fs::create_dir_all(output_root)?;
+    check_output_collisions(output_root, &inventory.images)?;
+    let seed = EncoderSeed {
+        codec: winner.codec,
+        fidelity: winner.fidelity,
+        settings: EncoderSettings {
+            values: winner.settings.clone(),
+        },
+        approximation: false,
+    };
+    let mut files = Vec::new();
+    let mut expected_outputs = Vec::new();
+    for image in &inventory.images {
+        let converted = convert_one(image, input_root, output_root, &seed, profile, tools)?;
+        expected_outputs.push(converted.output.clone());
+        files.push(converted);
+    }
+    let mut copied_sidecars = Vec::new();
+    for image in &inventory.images {
+        for sidecar in image_sidecars(input_root, image, &inventory.sidecars) {
+            let target =
+                reassociated_sidecar_path(input_root, output_root, image, &sidecar, winner.codec);
+            copy_file_preserving_times(&sidecar.path, &target)?;
+            copied_sidecars.push(target.clone());
+            expected_outputs.push(target);
+        }
+    }
+    let mut copied_unsupported = Vec::new();
+    let mut skipped_unsupported = Vec::new();
+    for file in inventory.unsupported {
+        if options.copy_unsupported {
+            let target = output_root.join(&file.relative_path);
+            copy_file_preserving_times(&file.path, &target)?;
+            copied_unsupported.push(target.clone());
+            expected_outputs.push(target);
+        } else {
+            skipped_unsupported.push(file.relative_path);
+        }
+    }
+    let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
+    let source_hashes_stable = inventory
+        .images
+        .iter()
+        .all(|image| sha256_file(&image.path).is_ok_and(|hash| hash == image.sha256));
+    Ok(ConversionReport {
+        input_root: input_root.to_path_buf(),
+        output_root: output_root.to_path_buf(),
+        codec: winner.codec.to_string(),
+        settings: winner.settings.clone(),
+        files,
+        copied_sidecars,
+        copied_unsupported,
+        skipped_unsupported,
+        source_hashes_stable,
+        unexpected_output_files,
+    })
+}
+
+fn convert_one(
+    image: &InputImage,
+    input_root: &Path,
+    output_root: &Path,
+    seed: &EncoderSeed,
+    profile: &QualityProfile,
+    tools: &ToolPaths,
+) -> Result<FileConversion> {
+    let extension = codec_extension(seed.codec);
+    let mut relative = image.relative_path.clone();
+    relative.set_extension(extension);
+    let final_output = output_root.join(&relative);
+    if let Some(parent) = final_output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let workdir = output_root
+        .join(".photo-bench-tmp")
+        .join(&image.sha256[..12]);
+    let _ = fs::remove_dir_all(&workdir);
+    fs::create_dir_all(&workdir)?;
+    let mode = encoder_input_mode(seed.codec, &image.path);
+    let intermediate = prepare_intermediate(&image.path, mode, &workdir)?;
+    let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
+    let encoded = workdir.join(format!("encoded.{extension}"));
+    let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
+    let encoded_size = fs::metadata(&encoded)?.len();
+    let reduction_percent = 100.0 * (1.0 - encoded_size as f64 / image.size_bytes.max(1) as f64);
+    let reduction_bytes = image.size_bytes as i64 - encoded_size as i64;
+    let use_original = profile
+        .size_reduction
+        .percent
+        .is_some_and(|required| reduction_percent < required)
+        || profile
+            .size_reduction
+            .bytes
+            .is_some_and(|required| reduction_bytes < required as i64);
+    let action;
+    let output_size;
+    if use_original {
+        copy_file_preserving_times(
+            &image.path,
+            &final_output.with_extension(
+                image
+                    .path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or(extension),
+            ),
+        )?;
+        action = "copied-original";
+        output_size = image.size_bytes;
+    } else {
+        fs::copy(&encoded, &final_output)?;
+        copy_metadata(
+            &image.path,
+            &final_output,
+            mode == EncoderInputMode::Direct,
+            tools,
+        )?;
+        copy_file_times(&image.path, &final_output)?;
+        action = "converted";
+        output_size = encoded_size;
+    }
+    let output_path = if use_original {
+        final_output.with_extension(
+            image
+                .path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or(extension),
+        )
+    } else {
+        final_output.clone()
+    };
+    let verification = verify_output(image, &output_path, seed.codec, tools)?;
+    let metadata_warnings = metadata_warnings(
+        &image.path,
+        &output_path,
+        mode == EncoderInputMode::Direct,
+        tools,
+    )?;
+    let _ = fs::remove_dir_all(&workdir);
+    Ok(FileConversion {
+        source: input_root.join(&image.relative_path),
+        output: output_path,
+        codec: seed.codec.to_string(),
+        action: action.to_string(),
+        source_size: image.size_bytes,
+        output_size,
+        reduction_percent,
+        encode_ms,
+        metadata_warnings,
+        verification,
+    })
+}
+
+fn copy_metadata(
+    source: &Path,
+    output: &Path,
+    direct_input: bool,
+    tools: &ToolPaths,
+) -> Result<()> {
+    let mut command = Command::new(tools.get("exiftool")?);
+    command
+        .arg("-overwrite_original")
+        .arg("-TagsFromFile")
+        .arg(source)
+        .arg("-all:all");
+    if !direct_input {
+        command.arg("-Orientation#=1");
+    }
+    command.arg(output);
+    let result = command.output().context("running exiftool")?;
+    if !result.status.success() {
+        bail!(
+            "metadata copy failed for {}: {}{}",
+            output.display(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn metadata_warnings(
+    source: &Path,
+    output: &Path,
+    direct_input: bool,
+    tools: &ToolPaths,
+) -> Result<Vec<String>> {
+    let source_tags = exiftool_tags(source, tools)?;
+    let output_tags = exiftool_tags(output, tools)?;
+    let mut warnings = Vec::new();
+    for tag in ["Make", "Model", "DateTimeOriginal", "ProfileDescription"] {
+        if source_tags.contains_key(tag) && !output_tags.contains_key(tag) {
+            warnings.push(format!("missing {tag}"));
+        }
+    }
+    if direct_input {
+        if let (Some(source), Some(output)) = (
+            source_tags.get("Orientation"),
+            output_tags.get("Orientation"),
+        ) {
+            if source != output {
+                warnings.push("orientation changed".to_string());
+            }
+        }
+    } else if output_tags
+        .get("Orientation")
+        .is_some_and(|orientation| !orientation.contains("Horizontal") && orientation != "1")
+    {
+        warnings.push("canonical output is not tagged as normal orientation".to_string());
+    }
+    Ok(warnings)
+}
+
+fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, String>> {
+    let output = Command::new(tools.get("exiftool")?)
+        .arg("-json")
+        .arg("-Orientation")
+        .arg("-Make")
+        .arg("-Model")
+        .arg("-DateTimeOriginal")
+        .arg("-ProfileDescription")
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Ok(HashMap::new());
+    }
+    let values: Vec<HashMap<String, serde_json::Value>> =
+        serde_json::from_slice(&output.stdout).unwrap_or_default();
+    Ok(values
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_string())))
+        .collect())
+}
+
+fn verify_output(
+    image: &InputImage,
+    output: &Path,
+    codec: CodecKind,
+    tools: &ToolPaths,
+) -> Result<String> {
+    let source_dimensions = oriented_dimensions(&image.path)?;
+    let output_dimensions = if output.extension().and_then(|extension| extension.to_str())
+        == image
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+    {
+        oriented_dimensions(output)?
+    } else {
+        let decoded = output.with_extension("verify.png");
+        decode_for_metric(codec, output, &decoded, false, &image.path, tools)?;
+        let dimensions = image::image_dimensions(&decoded)?;
+        let _ = fs::remove_file(decoded);
+        dimensions
+    };
+    if source_dimensions != output_dimensions {
+        bail!(
+            "dimension verification failed for {}: source {:?}, output {:?}",
+            image.path.display(),
+            source_dimensions,
+            output_dimensions
+        );
+    }
+    Ok("decode-and-dimensions-ok".to_string())
+}
+
+fn oriented_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let dimensions = decoder.dimensions();
+    Ok(match orientation {
+        image::metadata::Orientation::Rotate90
+        | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH
+        | image::metadata::Orientation::Rotate270FlipH => (dimensions.1, dimensions.0),
+        _ => dimensions,
+    })
+}
+
+fn codec_extension(codec: CodecKind) -> &'static str {
+    match codec {
+        CodecKind::Jxl => "jxl",
+        CodecKind::Avif => "avif",
+        CodecKind::WebP => "webp",
+        CodecKind::MozJpeg => "jpg",
+    }
+}
+
+fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<()> {
+    let mut names: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for image in images {
+        let mut relative = image.relative_path.clone();
+        // The extension is replaced later. Reserve the stem because fallback copies may preserve
+        // the original extension, and both artifacts must not collide with another conversion.
+        relative.set_extension("");
+        names
+            .entry(relative)
+            .or_default()
+            .push(image.relative_path.clone());
+    }
+    let collisions: Vec<_> = names
+        .into_iter()
+        .filter(|(_, sources)| sources.len() > 1)
+        .collect();
+    if !collisions.is_empty() {
+        let list = collisions
+            .iter()
+            .map(|(stem, sources)| {
+                format!(
+                    "{} <= {}",
+                    output_root.join(stem).display(),
+                    sources
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("output filename collisions:\n{list}");
+    }
+    Ok(())
+}
+
+fn image_sidecars<'a>(
+    input_root: &Path,
+    image: &InputImage,
+    sidecars: &'a [UnsupportedFile],
+) -> Vec<&'a UnsupportedFile> {
+    let stem = image
+        .relative_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let filename = image
+        .relative_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    sidecars
+        .iter()
+        .filter(|sidecar| {
+            let sidecar_name = sidecar
+                .relative_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            sidecar.relative_path.parent() == image.relative_path.parent()
+                && (sidecar_name == format!("{stem}.xmp")
+                    || sidecar_name == format!("{filename}.xmp"))
+        })
+        .map(|sidecar| {
+            let _ = input_root;
+            sidecar
+        })
+        .collect()
+}
+
+fn reassociated_sidecar_path(
+    input_root: &Path,
+    output_root: &Path,
+    image: &InputImage,
+    sidecar: &UnsupportedFile,
+    codec: CodecKind,
+) -> PathBuf {
+    let sidecar_name = sidecar
+        .relative_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let stem = image
+        .relative_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let source_name = image
+        .relative_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut output_relative = image.relative_path.clone();
+    output_relative.set_file_name(if sidecar_name == format!("{stem}.xmp") {
+        format!("{stem}.xmp")
+    } else {
+        format!("{stem}.{}.xmp", codec_extension(codec))
+    });
+    let source_stem = source_name.strip_suffix(".xmp").unwrap_or(&source_name);
+    let _ = (input_root, source_stem);
+    output_root.join(output_relative)
+}
+
+fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, destination)?;
+    copy_file_times(source, destination)
+}
+
+fn copy_file_times(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::metadata(source)?;
+    let file = fs::File::options().write(true).open(destination)?;
+    let times = fs::FileTimes::new()
+        .set_accessed(metadata.accessed()?)
+        .set_modified(metadata.modified()?);
+    file.set_times(times)?;
+    Ok(())
+}
+
+fn unexpected_files(output_root: &Path, expected: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let expected: std::collections::HashSet<_> = expected
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    let mut unexpected = Vec::new();
+    for entry in walkdir::WalkDir::new(output_root).follow_links(false) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry
+            .path()
+            .components()
+            .any(|component| component.as_os_str() == ".photo-bench-tmp")
+        {
+            continue;
+        }
+        let canonical = entry.path().canonicalize()?;
+        if !expected.contains(&canonical) {
+            unexpected.push(entry.path().to_path_buf());
+        }
+    }
+    Ok(unexpected)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    let bytes = fs::read(path)?;
+    Ok(sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result<()> {
+    fs::create_dir_all(directory)?;
+    fs::write(
+        directory.join("conversion-report.json"),
+        serde_json::to_string_pretty(report)?,
+    )?;
+    let mut csv = String::from(
+        "source,output,action,source_size,output_size,reduction_percent,verification\n",
+    );
+    for file in &report.files {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{:.3},{}\n",
+            csv_escape(&file.source.display().to_string()),
+            csv_escape(&file.output.display().to_string()),
+            file.action,
+            file.source_size,
+            file.output_size,
+            file.reduction_percent,
+            file.verification
+        ));
+    }
+    fs::write(directory.join("conversion-report.csv"), csv)?;
+    let rows = report
+        .files
+        .iter()
+        .map(|file| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{}</td></tr>",
+                html_escape(&file.source.display().to_string()),
+                html_escape(&file.output.display().to_string()),
+                file.action,
+                file.reduction_percent,
+                file.verification
+            )
+        })
+        .collect::<String>();
+    fs::write(
+        directory.join("conversion-report.html"),
+        format!(
+            "<!doctype html><meta charset=utf-8><title>photo-bench conversion report</title><h1>photo-bench conversion report</h1><p>codec: {}</p><table border=1><tr><th>source</th><th>output</th><th>action</th><th>reduction</th><th>verification</th></tr>{rows}</table>",
+            html_escape(&report.codec)
+        ),
+    )?;
+    Ok(())
+}
+
+fn csv_escape(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_stem_collisions() {
+        let root = Path::new("/out");
+        let image = |name: &str| InputImage {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+            width: 1,
+            height: 1,
+            sha256: name.into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+        };
+        assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")]).is_err());
+        assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")]).is_ok());
+    }
+}

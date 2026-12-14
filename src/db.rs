@@ -1,0 +1,192 @@
+use crate::benchmark::{Stage, VariantMeasurement};
+use crate::codec::FidelityClass;
+use anyhow::{Result, bail};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub struct BenchmarkDatabase {
+    connection: Connection,
+}
+
+impl BenchmarkDatabase {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let connection = Connection::open(path)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                input_root TEXT NOT NULL,
+                workdir TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                profile_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS measurements (
+                run_id INTEGER NOT NULL,
+                image_sha256 TEXT NOT NULL,
+                image_path TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                codec TEXT NOT NULL,
+                fidelity TEXT NOT NULL,
+                settings_json TEXT NOT NULL,
+                approximation INTEGER NOT NULL,
+                encode_ms INTEGER NOT NULL,
+                output_size INTEGER NOT NULL,
+                ssimulacra2 REAL NOT NULL,
+                butteraugli_max REAL NOT NULL,
+                butteraugli_pnorm REAL NOT NULL,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS measurements_lookup
+                ON measurements(run_id, image_sha256, stage, codec, fidelity, settings_json);",
+        )?;
+        Ok(Self { connection })
+    }
+
+    pub fn insert_run(
+        &self,
+        input_root: &Path,
+        workdir: &Path,
+        profile_name: &str,
+        profile_json: &str,
+    ) -> Result<i64> {
+        self.connection.execute(
+            "INSERT INTO runs(input_root, workdir, profile_name, profile_json) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                input_root.to_string_lossy(),
+                workdir.to_string_lossy(),
+                profile_name,
+                profile_json
+            ],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub fn insert_measurements(
+        &self,
+        run_id: i64,
+        measurements: &[VariantMeasurement],
+    ) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO measurements(
+                    run_id, image_sha256, image_path, stage, codec, fidelity, settings_json,
+                    approximation, encode_ms, output_size, ssimulacra2, butteraugli_max,
+                    butteraugli_pnorm, error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            for measurement in measurements {
+                statement.execute(params![
+                    run_id,
+                    measurement.image_sha256,
+                    measurement.image_path.to_string_lossy(),
+                    stage_name(measurement.stage),
+                    measurement.codec.to_string(),
+                    measurement.fidelity.to_string(),
+                    serde_json::to_string(&measurement.settings)?,
+                    measurement.approximation as i64,
+                    measurement.encode_ms as i64,
+                    measurement.output_size as i64,
+                    finite_or_zero(measurement.ssimulacra2),
+                    finite_or_zero(measurement.butteraugli_max),
+                    finite_or_zero(measurement.butteraugli_pnorm),
+                    measurement.error,
+                ])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn load_measurements(&self, run_id: i64) -> Result<Vec<VariantMeasurement>> {
+        let mut statement = self.connection.prepare(
+            "SELECT image_sha256, image_path, stage, codec, fidelity, settings_json, approximation,
+                    encode_ms, output_size, ssimulacra2, butteraugli_max, butteraugli_pnorm, error
+             FROM measurements WHERE run_id = ?1",
+        )?;
+        let rows = statement.query_map(params![run_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, f64>(9)?,
+                row.get::<_, f64>(10)?,
+                row.get::<_, f64>(11)?,
+                row.get::<_, Option<String>>(12)?,
+            ))
+        })?;
+        let mut measurements = Vec::new();
+        for row in rows {
+            let (
+                image_sha256,
+                image_path,
+                stage,
+                codec,
+                fidelity,
+                settings_json,
+                approximation,
+                encode_ms,
+                output_size,
+                ssimulacra2,
+                butteraugli_max,
+                butteraugli_pnorm,
+                error,
+            ) = row?;
+            measurements.push(VariantMeasurement {
+                image_sha256,
+                image_path: PathBuf::from(image_path),
+                stage: parse_stage(&stage)?,
+                codec: codec.parse()?,
+                fidelity: parse_fidelity(&fidelity)?,
+                settings: serde_json::from_str::<BTreeMap<String, Value>>(&settings_json)?,
+                approximation: approximation != 0,
+                encode_ms: encode_ms as u64,
+                output_size: output_size as u64,
+                ssimulacra2,
+                butteraugli_max,
+                butteraugli_pnorm,
+                error,
+            });
+        }
+        Ok(measurements)
+    }
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Screening => "screening",
+        Stage::Validation => "validation",
+    }
+}
+
+fn parse_stage(value: &str) -> Result<Stage> {
+    match value {
+        "screening" => Ok(Stage::Screening),
+        "validation" => Ok(Stage::Validation),
+        other => bail!("unknown stage `{other}`"),
+    }
+}
+
+fn parse_fidelity(value: &str) -> Result<FidelityClass> {
+    match value {
+        "full-chroma" => Ok(FidelityClass::FullChroma),
+        "quarter-chroma" => Ok(FidelityClass::QuarterChroma),
+        "source-exact" => Ok(FidelityClass::SourceExact),
+        other => bail!("unknown fidelity `{other}`"),
+    }
+}

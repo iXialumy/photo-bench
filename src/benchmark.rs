@@ -1,0 +1,704 @@
+use crate::codec::{CodecKind, EncoderSeed, FidelityClass};
+use crate::config::AppConfig;
+use crate::input::{InputImage, scan_collection, select_benchmark_images, write_canonical_png};
+use crate::metrics::measure;
+use crate::pipeline::{
+    ToolPaths, decode_for_metric, encode_image, encoder_input_mode, prepare_intermediate,
+    source_has_orientation_transform,
+};
+use crate::profile::{MetricStat, QualityProfile};
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Digest;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantMeasurement {
+    pub image_sha256: String,
+    pub image_path: PathBuf,
+    pub stage: Stage,
+    pub codec: CodecKind,
+    pub fidelity: FidelityClass,
+    pub settings: BTreeMap<String, Value>,
+    pub approximation: bool,
+    pub encode_ms: u64,
+    pub output_size: u64,
+    pub ssimulacra2: f64,
+    pub butteraugli_max: f64,
+    pub butteraugli_pnorm: f64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Screening,
+    Validation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregateEvaluation {
+    pub codec: CodecKind,
+    pub fidelity: FidelityClass,
+    pub settings: BTreeMap<String, Value>,
+    pub image_count: usize,
+    pub error_count: usize,
+    pub average_output_size: f64,
+    pub total_output_size: u64,
+    pub average_encode_ms: f64,
+    pub ssimulacra2_mean: f64,
+    pub ssimulacra2_p05: f64,
+    pub butteraugli_max: f64,
+    pub butteraugli_pnorm_mean: f64,
+    pub passes: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchmarkOutcome {
+    pub measurements: Vec<VariantMeasurement>,
+    pub screening_evaluations: Vec<AggregateEvaluation>,
+    pub validation_evaluations: Vec<AggregateEvaluation>,
+    pub winner: Option<AggregateEvaluation>,
+    pub exhaustive: bool,
+}
+
+pub fn run_benchmark(
+    input_root: &Path,
+    workdir: &Path,
+    config: &AppConfig,
+    profile: &QualityProfile,
+    tools: &ToolPaths,
+) -> Result<BenchmarkOutcome> {
+    fs::create_dir_all(workdir)?;
+    let inventory = scan_collection(input_root)?;
+    if inventory.images.is_empty() {
+        bail!(
+            "no supported input images found in {}",
+            input_root.display()
+        );
+    }
+    let (screening, validation, exhaustive) = select_benchmark_images(
+        &inventory.images,
+        config.benchmark.exhaustive_threshold,
+        config.benchmark.sampled_total,
+        config.benchmark.screening_images,
+        config.benchmark.validation_images,
+    );
+    let references = prepare_references(&screening, &validation, workdir)?;
+    let mut seeds = crate::codec::default_encoder_seeds();
+    filter_codecs(&mut seeds, &config.codecs.allowlist)?;
+    if inventory
+        .images
+        .iter()
+        .all(|image| image.chroma.as_deref() == Some("4:2:0"))
+    {
+        seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
+    }
+    if inventory.images.iter().all(|image| {
+        image
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
+            })
+    }) {
+        seeds.push(crate::codec::jpeg_xl_lossless_seed());
+    }
+
+    let mut measurements = evaluate_seeds(
+        &seeds,
+        &screening,
+        Stage::Screening,
+        &references,
+        workdir,
+        tools,
+    )?;
+    let mut screening_evaluations =
+        evaluate_configurations(&measurements, Stage::Screening, profile);
+
+    let refinement_seeds =
+        choose_refinement_seeds(&screening_evaluations, config.benchmark.refinement_budget);
+    if !refinement_seeds.is_empty() {
+        let refined = evaluate_seeds(
+            &refinement_seeds,
+            &screening,
+            Stage::Screening,
+            &references,
+            workdir,
+            tools,
+        )?;
+        measurements.extend(refined);
+        screening_evaluations = evaluate_configurations(&measurements, Stage::Screening, profile);
+    }
+
+    let validation_candidates = choose_validation_candidates(&screening_evaluations);
+    let mut validation_measurements = evaluate_seeds(
+        &validation_candidates,
+        &validation,
+        Stage::Validation,
+        &references,
+        workdir,
+        tools,
+    )?;
+    let mut validation_evaluations =
+        evaluate_configurations(&validation_measurements, Stage::Validation, profile);
+
+    let validation_refinements = choose_validation_refinements(
+        &validation_evaluations,
+        config.benchmark.refinement_budget / 2,
+    );
+    if !validation_refinements.is_empty() {
+        let refined = evaluate_seeds(
+            &validation_refinements,
+            &validation,
+            Stage::Validation,
+            &references,
+            workdir,
+            tools,
+        )?;
+        validation_measurements.extend(refined);
+        validation_evaluations =
+            evaluate_configurations(&validation_measurements, Stage::Validation, profile);
+    }
+    measurements.extend(validation_measurements);
+
+    let winner = choose_winner(&validation_evaluations, config.selection.near_tie_percent);
+    Ok(BenchmarkOutcome {
+        measurements,
+        screening_evaluations,
+        validation_evaluations,
+        winner,
+        exhaustive,
+    })
+}
+
+fn prepare_references(
+    screening: &[InputImage],
+    validation: &[InputImage],
+    workdir: &Path,
+) -> Result<HashMap<String, PathBuf>> {
+    let mut references = HashMap::new();
+    for image in screening.iter().chain(validation.iter()) {
+        if references.contains_key(&image.sha256) {
+            continue;
+        }
+        let output = workdir
+            .join("references")
+            .join(format!("{}.png", image.sha256));
+        if !output.exists() {
+            write_canonical_png(&image.path, &output).with_context(|| {
+                format!("creating canonical reference for {}", image.path.display())
+            })?;
+        }
+        references.insert(image.sha256.clone(), output);
+    }
+    Ok(references)
+}
+
+fn filter_codecs(seeds: &mut Vec<EncoderSeed>, allowlist: &[String]) -> Result<()> {
+    let codecs: Vec<CodecKind> = allowlist
+        .iter()
+        .map(|codec| codec.parse())
+        .collect::<Result<_>>()?;
+    seeds.retain(|seed| codecs.contains(&seed.codec));
+    if seeds.is_empty() {
+        bail!("codec allowlist does not contain any benchmarkable codec");
+    }
+    Ok(())
+}
+
+fn evaluate_seeds(
+    seeds: &[EncoderSeed],
+    images: &[InputImage],
+    stage: Stage,
+    references: &HashMap<String, PathBuf>,
+    workdir: &Path,
+    tools: &ToolPaths,
+) -> Result<Vec<VariantMeasurement>> {
+    let tasks: Vec<_> = seeds
+        .iter()
+        .flat_map(|seed| {
+            images
+                .iter()
+                .map(move |image| (seed.clone(), image.clone()))
+        })
+        .collect();
+    let stage_dir = workdir.join(match stage {
+        Stage::Screening => "screening",
+        Stage::Validation => "validation",
+    });
+    Ok(tasks
+        .par_iter()
+        .map(|(seed, image)| evaluate_one(seed, image, stage, references, &stage_dir, tools))
+        .collect())
+}
+
+fn evaluate_one(
+    seed: &EncoderSeed,
+    image: &InputImage,
+    stage: Stage,
+    references: &HashMap<String, PathBuf>,
+    stage_dir: &Path,
+    tools: &ToolPaths,
+) -> VariantMeasurement {
+    let base = VariantMeasurement {
+        image_sha256: image.sha256.clone(),
+        image_path: image.path.clone(),
+        stage,
+        codec: seed.codec,
+        fidelity: seed.fidelity,
+        settings: seed.settings.values.clone(),
+        approximation: seed.approximation,
+        encode_ms: 0,
+        output_size: 0,
+        ssimulacra2: f64::NAN,
+        butteraugli_max: f64::NAN,
+        butteraugli_pnorm: f64::NAN,
+        error: None,
+    };
+    match evaluate_one_inner(seed, image, stage, references, stage_dir, tools) {
+        Ok((encode_ms, output_size, metrics)) => VariantMeasurement {
+            encode_ms,
+            output_size,
+            ssimulacra2: metrics.ssimulacra2,
+            butteraugli_max: metrics.butteraugli_max,
+            butteraugli_pnorm: metrics.butteraugli_pnorm,
+            ..base
+        },
+        Err(error) => VariantMeasurement {
+            error: Some(format!("{error:#}")),
+            ..base
+        },
+    }
+}
+
+fn evaluate_one_inner(
+    seed: &EncoderSeed,
+    image: &InputImage,
+    _stage: Stage,
+    references: &HashMap<String, PathBuf>,
+    stage_dir: &Path,
+    tools: &ToolPaths,
+) -> Result<(u64, u64, crate::metrics::MetricValues)> {
+    let variant_id = variant_id(seed, image);
+    let variant_dir = stage_dir.join(&variant_id);
+    fs::create_dir_all(&variant_dir)?;
+    let mode = encoder_input_mode(seed.codec, &image.path);
+    let intermediate = prepare_intermediate(&image.path, mode, &variant_dir)?;
+    let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
+    let extension = match seed.codec {
+        CodecKind::Jxl => "jxl",
+        CodecKind::Avif => "avif",
+        CodecKind::WebP => "webp",
+        CodecKind::MozJpeg => "jpg",
+    };
+    let encoded = variant_dir.join(format!("output.{extension}"));
+    let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
+    let decoded = variant_dir.join("decoded.png");
+    let apply_orientation = mode == crate::pipeline::EncoderInputMode::Direct
+        && matches!(seed.codec, CodecKind::WebP | CodecKind::MozJpeg)
+        && source_has_orientation_transform(&image.path);
+    decode_for_metric(
+        seed.codec,
+        &encoded,
+        &decoded,
+        apply_orientation,
+        &image.path,
+        tools,
+    )?;
+    let reference = references
+        .get(&image.sha256)
+        .ok_or_else(|| anyhow::anyhow!("missing canonical reference"))?;
+    let metrics = measure(reference, &decoded, tools)?;
+    let output_size = fs::metadata(&encoded)?.len();
+    // Temporary variants are deliberately removed after metric evaluation. The database/report
+    // retains enough information to regenerate them.
+    let _ = fs::remove_dir_all(&variant_dir);
+    Ok((encode_ms, output_size, metrics))
+}
+
+fn variant_id(seed: &EncoderSeed, image: &InputImage) -> String {
+    let text = format!(
+        "{}:{}:{}:{}",
+        seed.codec,
+        seed.fidelity,
+        serde_json::to_string(&seed.settings.values).unwrap_or_default(),
+        image.sha256
+    );
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn evaluate_configurations(
+    measurements: &[VariantMeasurement],
+    stage: Stage,
+    profile: &QualityProfile,
+) -> Vec<AggregateEvaluation> {
+    let mut groups: BTreeMap<(CodecKind, FidelityClass, String), Vec<&VariantMeasurement>> =
+        BTreeMap::new();
+    for measurement in measurements
+        .iter()
+        .filter(|measurement| measurement.stage == stage)
+    {
+        let key_text = serde_json::to_string(&measurement.settings).unwrap_or_default();
+        groups
+            .entry((measurement.codec, measurement.fidelity, key_text))
+            .or_default()
+            .push(measurement);
+    }
+    groups
+        .into_iter()
+        .map(|((codec, fidelity, _), group)| evaluate_group(codec, fidelity, &group, profile))
+        .collect()
+}
+
+fn evaluate_group(
+    codec: CodecKind,
+    fidelity: FidelityClass,
+    group: &[&VariantMeasurement],
+    profile: &QualityProfile,
+) -> AggregateEvaluation {
+    let successful: Vec<_> = group
+        .iter()
+        .filter(|measurement| measurement.error.is_none())
+        .copied()
+        .collect();
+    let ssim_values: Vec<_> = successful
+        .iter()
+        .map(|measurement| measurement.ssimulacra2)
+        .collect();
+    let butter_values: Vec<_> = successful
+        .iter()
+        .map(|measurement| measurement.butteraugli_max)
+        .collect();
+    let butter_pnorm_values: Vec<_> = successful
+        .iter()
+        .map(|measurement| measurement.butteraugli_pnorm)
+        .collect();
+    let mut outcomes = HashMap::new();
+    for constraint in &profile.constraints {
+        let values = match constraint.metric.as_str() {
+            "ssimulacra2" => &ssim_values,
+            "butteraugli" | "butteraugli_max" => &butter_values,
+            "butteraugli_pnorm" => &butter_pnorm_values,
+            _ => continue,
+        };
+        let Some(value) = statistic(values, &constraint.statistic) else {
+            outcomes.insert(constraint.id.clone(), false);
+            continue;
+        };
+        outcomes.insert(
+            constraint.id.clone(),
+            constraint.op.compare(value, constraint.value),
+        );
+    }
+    let passes = !successful.is_empty()
+        && group.iter().all(|measurement| measurement.error.is_none())
+        && profile.gate.evaluate(&outcomes).unwrap_or(false);
+    let total_output_size: u64 = successful
+        .iter()
+        .map(|measurement| measurement.output_size)
+        .sum();
+    let encode_total: u64 = successful
+        .iter()
+        .map(|measurement| measurement.encode_ms)
+        .sum();
+    AggregateEvaluation {
+        codec,
+        fidelity,
+        settings: group[0].settings.clone(),
+        image_count: successful.len(),
+        error_count: group.len() - successful.len(),
+        average_output_size: total_output_size as f64 / successful.len().max(1) as f64,
+        total_output_size,
+        average_encode_ms: encode_total as f64 / successful.len().max(1) as f64,
+        ssimulacra2_mean: statistic(&ssim_values, &MetricStat::Mean).unwrap_or(f64::NAN),
+        ssimulacra2_p05: statistic(&ssim_values, &MetricStat::Percentile(5)).unwrap_or(f64::NAN),
+        butteraugli_max: statistic(&butter_values, &MetricStat::Max).unwrap_or(f64::NAN),
+        butteraugli_pnorm_mean: statistic(&butter_pnorm_values, &MetricStat::Mean)
+            .unwrap_or(f64::NAN),
+        passes,
+    }
+}
+
+fn statistic(values: &[f64], statistic: &MetricStat) -> Option<f64> {
+    let mut values: Vec<_> = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    match statistic {
+        MetricStat::Mean => Some(values.iter().sum::<f64>() / values.len() as f64),
+        MetricStat::Median => percentile(&values, 50),
+        MetricStat::Percentile(percent) => percentile(&values, *percent),
+        MetricStat::Min => values.first().copied(),
+        MetricStat::Max => values.last().copied(),
+    }
+}
+
+fn percentile(values: &[f64], percent: u8) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let rank = ((f64::from(percent) / 100.0) * (values.len() - 1) as f64).round() as usize;
+    values.get(rank).copied()
+}
+
+fn choose_refinement_seeds(evaluations: &[AggregateEvaluation], budget: usize) -> Vec<EncoderSeed> {
+    let mut seeds = Vec::new();
+    for group in group_evaluations(evaluations) {
+        if seeds.len() >= budget {
+            break;
+        }
+        if let Some(seed) = refinement_seed_for_group(&group) {
+            seeds.push(seed);
+        }
+    }
+    seeds
+}
+
+fn choose_validation_candidates(evaluations: &[AggregateEvaluation]) -> Vec<EncoderSeed> {
+    group_evaluations(evaluations)
+        .into_iter()
+        .filter_map(|group| {
+            let passing: Vec<_> = group
+                .iter()
+                .filter(|evaluation| evaluation.passes)
+                .collect();
+            let selected = if passing.is_empty() {
+                group.iter().max_by(|left, right| {
+                    quality_axis_value(left.codec, &left.settings)
+                        .partial_cmp(&quality_axis_value(right.codec, &right.settings))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            } else {
+                passing
+                    .iter()
+                    .min_by(|left, right| {
+                        left.average_output_size
+                            .total_cmp(&right.average_output_size)
+                    })
+                    .copied()
+            }?;
+            Some(seed_from_evaluation(selected))
+        })
+        .collect()
+}
+
+fn choose_validation_refinements(
+    evaluations: &[AggregateEvaluation],
+    budget: usize,
+) -> Vec<EncoderSeed> {
+    let mut seeds = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for group in group_evaluations(evaluations) {
+        if seeds.len() >= budget {
+            break;
+        }
+        let passing: Vec<_> = group
+            .iter()
+            .filter(|evaluation| evaluation.passes)
+            .collect();
+        if !passing.is_empty() {
+            continue;
+        }
+        let Some(best) = group.iter().max_by(|left, right| {
+            quality_axis_value(left.codec, &left.settings)
+                .partial_cmp(&quality_axis_value(right.codec, &right.settings))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
+            continue;
+        };
+        if let Some(seed) = step_quality_up(seed_from_evaluation(best)) {
+            let key = format!(
+                "{}:{}:{}",
+                seed.codec,
+                seed.fidelity,
+                serde_json::to_string(&seed.settings.values).unwrap_or_default()
+            );
+            if seen.insert(key) {
+                seeds.push(seed);
+            }
+        }
+    }
+    seeds
+}
+
+fn group_evaluations<'a>(
+    evaluations: &'a [AggregateEvaluation],
+) -> Vec<Vec<&'a AggregateEvaluation>> {
+    let mut groups: BTreeMap<(CodecKind, FidelityClass), Vec<&AggregateEvaluation>> =
+        BTreeMap::new();
+    for evaluation in evaluations {
+        groups
+            .entry((evaluation.codec, evaluation.fidelity))
+            .or_default()
+            .push(evaluation);
+    }
+    groups.into_values().collect()
+}
+
+fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSeed> {
+    let passing: Vec<_> = group
+        .iter()
+        .filter(|evaluation| evaluation.passes)
+        .collect();
+    let failing: Vec<_> = group
+        .iter()
+        .filter(|evaluation| !evaluation.passes)
+        .collect();
+    let base = if passing.is_empty() {
+        group.iter().max_by(|left, right| {
+            quality_axis_value(left.codec, &left.settings)
+                .partial_cmp(&quality_axis_value(right.codec, &right.settings))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?
+    } else if failing.is_empty() {
+        passing
+            .iter()
+            .min_by(|left, right| {
+                left.average_output_size
+                    .total_cmp(&right.average_output_size)
+            })
+            .copied()?
+    } else {
+        passing
+            .iter()
+            .min_by(|left, right| {
+                left.average_output_size
+                    .total_cmp(&right.average_output_size)
+            })
+            .copied()?
+    };
+    let seed = seed_from_evaluation(base);
+    if passing.is_empty() {
+        step_quality_up(seed)
+    } else {
+        step_quality_down(seed)
+    }
+}
+
+fn seed_from_evaluation(evaluation: &AggregateEvaluation) -> EncoderSeed {
+    EncoderSeed {
+        codec: evaluation.codec,
+        fidelity: evaluation.fidelity,
+        settings: crate::codec::EncoderSettings {
+            values: evaluation.settings.clone(),
+        },
+        approximation: false,
+    }
+}
+
+fn quality_axis_value(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
+    match codec {
+        CodecKind::Jxl => settings.get("distance").and_then(Value::as_f64),
+        _ => settings.get("quality").and_then(Value::as_f64),
+    }
+}
+
+fn set_quality_axis(codec: CodecKind, settings: &mut BTreeMap<String, Value>, value: f64) {
+    let key = match codec {
+        CodecKind::Jxl => "distance",
+        _ => "quality",
+    };
+    let value = if codec == CodecKind::Jxl || codec == CodecKind::WebP {
+        Value::from((value * 100.0).round() / 100.0)
+    } else {
+        Value::from(value.round().clamp(0.0, 100.0) as i64)
+    };
+    settings.insert(key.to_string(), value);
+}
+
+fn step_quality_up(mut seed: EncoderSeed) -> Option<EncoderSeed> {
+    let current = quality_axis_value(seed.codec, &seed.settings.values)?;
+    let next = match seed.codec {
+        CodecKind::Jxl => (current * 0.85).max(0.1),
+        _ => (current + (100.0 - current) * 0.5).min(100.0),
+    };
+    if (next - current).abs() < 0.01 {
+        return None;
+    }
+    set_quality_axis(seed.codec, &mut seed.settings.values, next);
+    Some(seed)
+}
+
+fn step_quality_down(mut seed: EncoderSeed) -> Option<EncoderSeed> {
+    let current = quality_axis_value(seed.codec, &seed.settings.values)?;
+    let next = match seed.codec {
+        CodecKind::Jxl => (current * 1.15).min(3.0),
+        _ => (current * 0.95).max(50.0),
+    };
+    if (next - current).abs() < 0.01 {
+        return None;
+    }
+    set_quality_axis(seed.codec, &mut seed.settings.values, next);
+    Some(seed)
+}
+
+fn choose_winner(
+    evaluations: &[AggregateEvaluation],
+    near_tie_percent: f64,
+) -> Option<AggregateEvaluation> {
+    let mut passing: Vec<_> = evaluations
+        .iter()
+        .filter(|evaluation| evaluation.passes)
+        .collect();
+    passing.sort_by(|left, right| {
+        left.average_output_size
+            .total_cmp(&right.average_output_size)
+    });
+    let best = passing.first()?;
+    let threshold = best.average_output_size * (1.0 + near_tie_percent / 100.0);
+    passing
+        .iter()
+        .filter(|evaluation| evaluation.average_output_size <= threshold)
+        .min_by(|left, right| left.average_encode_ms.total_cmp(&right.average_encode_ms))
+        .map(|evaluation| (*evaluation).clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_uses_nearest_rank() {
+        assert_eq!(
+            statistic(&[1.0, 2.0, 3.0], &MetricStat::Percentile(50)),
+            Some(2.0)
+        );
+        assert_eq!(statistic(&[1.0, 2.0, 3.0], &MetricStat::Max), Some(3.0));
+    }
+
+    #[test]
+    fn quality_steps_respect_codec_direction() {
+        let jxl = seed_from_evaluation(&AggregateEvaluation {
+            codec: CodecKind::Jxl,
+            fidelity: FidelityClass::FullChroma,
+            settings: BTreeMap::from([("distance".into(), Value::from(1.0))]),
+            image_count: 1,
+            error_count: 0,
+            average_output_size: 1.0,
+            total_output_size: 1,
+            average_encode_ms: 1.0,
+            ssimulacra2_mean: 0.0,
+            ssimulacra2_p05: 0.0,
+            butteraugli_max: 0.0,
+            butteraugli_pnorm_mean: 0.0,
+            passes: false,
+        });
+        let up = step_quality_up(jxl).unwrap();
+        assert!(quality_axis_value(up.codec, &up.settings.values).unwrap() < 1.0);
+    }
+}

@@ -1,0 +1,380 @@
+use anyhow::{Context, Result, bail};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "tif", "tiff"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualStats {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub edge_density: f64,
+    pub colorfulness: f64,
+    pub entropy: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InputImage {
+    pub path: PathBuf,
+    pub relative_path: PathBuf,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+    pub stats: VisualStats,
+    pub chroma: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsupportedFile {
+    pub path: PathBuf,
+    pub relative_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputInventory {
+    pub images: Vec<InputImage>,
+    pub unsupported: Vec<UnsupportedFile>,
+    pub sidecars: Vec<UnsupportedFile>,
+}
+
+pub fn scan_collection(root: &Path) -> Result<InputInventory> {
+    if !root.is_dir() {
+        bail!("input directory {} does not exist", root.display());
+    }
+    let mut images = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut sidecars = Vec::new();
+    let mut paths = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            paths.push(entry.path().to_path_buf());
+        }
+    }
+    paths.sort();
+    for path in paths {
+        let relative_path = path.strip_prefix(root)?.to_path_buf();
+        let size_bytes = fs::metadata(&path)?.len();
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+            match inspect_image(&path, relative_path.clone(), size_bytes) {
+                Ok(image) => images.push(image),
+                Err(_error) => unsupported.push(UnsupportedFile {
+                    path: path.clone(),
+                    relative_path,
+                    size_bytes,
+                }),
+            }
+        } else if extension == "xmp" {
+            sidecars.push(UnsupportedFile {
+                path,
+                relative_path,
+                size_bytes,
+            });
+        } else {
+            unsupported.push(UnsupportedFile {
+                path,
+                relative_path,
+                size_bytes,
+            });
+        }
+    }
+    Ok(InputInventory {
+        images,
+        unsupported,
+        sidecars,
+    })
+}
+
+fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
+    let decoder = ImageReader::open(path)
+        .with_context(|| format!("opening {}", path.display()))?
+        .into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    let image = DynamicImage::from_decoder(decoder)?;
+    let stats = visual_stats(&image);
+    let bytes = fs::read(path)?;
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(InputImage {
+        path: path.to_path_buf(),
+        relative_path,
+        size_bytes,
+        width,
+        height,
+        sha256,
+        stats,
+        chroma: detect_jpeg_chroma(path),
+    })
+}
+
+fn detect_jpeg_chroma(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "jpg" | "jpeg") {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    // Baseline JPEG frame headers carry per-component sampling factors. This small parser only
+    // recognizes common 1x1, 2x1, and 2x2 luminance sampling and otherwise leaves chroma unknown.
+    let mut index = 2;
+    while index + 9 < bytes.len() {
+        if bytes[index] != 0xff {
+            index += 1;
+            continue;
+        }
+        let marker = bytes[index + 1];
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
+            if index + 10 > bytes.len() || length < 8 {
+                return None;
+            }
+            let components = bytes[index + 9];
+            if components >= 3 {
+                let sampling = bytes[index + 11];
+                return Some(match sampling {
+                    0x11 => "4:4:4".to_string(),
+                    0x21 => "4:2:2".to_string(),
+                    0x22 => "4:2:0".to_string(),
+                    _ => "unknown".to_string(),
+                });
+            }
+            return None;
+        }
+        if marker == 0xd8 || marker == 0x01 || matches!(marker, 0xd0..=0xd7) {
+            index += 2;
+        } else {
+            if index + 4 > bytes.len() {
+                return None;
+            }
+            let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
+            if length < 2 {
+                return None;
+            }
+            index += 2 + length;
+        }
+    }
+    None
+}
+
+pub fn visual_stats(image: &DynamicImage) -> VisualStats {
+    let rgb = image.to_rgb8();
+    let mut count = 0.0;
+    let mut sum = 0.0;
+    let mut sum_sq = 0.0;
+    let mut rg_sum = 0.0;
+    let mut yb_sum = 0.0;
+    let mut histogram = [0usize; 256];
+    for pixel in rgb.pixels() {
+        let [red, green, blue] = pixel.0;
+        let luma = 0.2126 * f64::from(red) + 0.7152 * f64::from(green) + 0.0722 * f64::from(blue);
+        sum += luma;
+        sum_sq += luma * luma;
+        count += 1.0;
+        histogram[luma.round().clamp(0.0, 255.0) as usize] += 1;
+        rg_sum += f64::from(red) - f64::from(green);
+        yb_sum += 0.5 * (f64::from(red) + f64::from(green)) - f64::from(blue);
+    }
+    if count == 0.0 {
+        return VisualStats {
+            brightness: 0.0,
+            contrast: 0.0,
+            edge_density: 0.0,
+            colorfulness: 0.0,
+            entropy: 0.0,
+        };
+    }
+    let brightness = sum / count;
+    let variance = (sum_sq / count) - brightness * brightness;
+    let width = rgb.width() as usize;
+    let height = rgb.height() as usize;
+    let mut edges = 0usize;
+    let mut comparisons = 0usize;
+    let raw = rgb.as_raw();
+    for y in 0..height.saturating_sub(1) {
+        for x in 0..width.saturating_sub(1) {
+            let offset = (y * width + x) * 3;
+            let right = (y * width + x + 1) * 3;
+            let down = ((y + 1) * width + x) * 3;
+            let luma = |offset: usize| {
+                0.2126 * f64::from(raw[offset])
+                    + 0.7152 * f64::from(raw[offset + 1])
+                    + 0.0722 * f64::from(raw[offset + 2])
+            };
+            if (luma(offset) - luma(right)).abs() > 24.0 || (luma(offset) - luma(down)).abs() > 24.0
+            {
+                edges += 1;
+            }
+            comparisons += 1;
+        }
+    }
+    let mut entropy = 0.0;
+    for occurrences in histogram {
+        if occurrences > 0 {
+            let probability = occurrences as f64 / count;
+            entropy -= probability * probability.log2();
+        }
+    }
+    VisualStats {
+        brightness,
+        contrast: variance.max(0.0).sqrt(),
+        edge_density: edges as f64 / comparisons.max(1) as f64,
+        colorfulness: ((rg_sum / count).abs() + (yb_sum / count).abs()) / 255.0,
+        entropy,
+    }
+}
+
+pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u32)> {
+    let mut decoder = ImageReader::open(source)
+        .with_context(|| format!("opening {}", source.display()))?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::File::create(destination)?;
+    let mut encoder = image::codecs::png::PngEncoder::new(file);
+    if let Some(profile) = icc {
+        let _ = encoder.set_icc_profile(profile);
+    }
+    let color = image.color().into();
+    encoder.write_image(image.as_bytes(), image.width(), image.height(), color)?;
+    Ok((image.width(), image.height()))
+}
+
+pub fn select_benchmark_images(
+    images: &[InputImage],
+    exhaustive_threshold: usize,
+    sampled_total: usize,
+    screening_count: usize,
+    validation_count: usize,
+) -> (Vec<InputImage>, Vec<InputImage>, bool) {
+    if images.len() <= exhaustive_threshold {
+        return (images.to_vec(), images.to_vec(), true);
+    }
+    let target_total = sampled_total.min(images.len());
+    let screening_target = screening_count.min(target_total);
+    let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
+    let mut remaining = images.to_vec();
+    remaining.sort_by(|left, right| left.sha256.cmp(&right.sha256));
+    let mut selected: Vec<InputImage> = Vec::new();
+    if let Some(first) = remaining.first().cloned() {
+        selected.push(first);
+    }
+    while selected.len() < target_total && selected.len() < images.len() {
+        let mut best_index = 0usize;
+        let mut best_distance = -1.0;
+        for (index, candidate) in remaining.iter().enumerate() {
+            if selected
+                .iter()
+                .any(|selected_image| selected_image.sha256 == candidate.sha256)
+            {
+                continue;
+            }
+            let distance = selected
+                .iter()
+                .map(|selected_image| feature_distance(candidate, selected_image))
+                .fold(f64::INFINITY, f64::min);
+            if distance > best_distance {
+                best_distance = distance;
+                best_index = index;
+            }
+        }
+        selected.push(remaining[best_index].clone());
+    }
+    selected.sort_by(|left, right| left.sha256.cmp(&right.sha256));
+    let screening = selected.iter().take(screening_target).cloned().collect();
+    let validation = selected
+        .iter()
+        .skip(screening_target)
+        .take(validation_target)
+        .cloned()
+        .collect();
+    (screening, validation, false)
+}
+
+fn feature_distance(left: &InputImage, right: &InputImage) -> f64 {
+    let stats = [
+        (left.stats.brightness - right.stats.brightness) / 255.0,
+        (left.stats.contrast - right.stats.contrast) / 128.0,
+        left.stats.edge_density - right.stats.edge_density,
+        left.stats.colorfulness - right.stats.colorfulness,
+        (left.stats.entropy - right.stats.entropy) / 8.0,
+        (left.width as f64 / left.height.max(1) as f64
+            - right.width as f64 / right.height.max(1) as f64)
+            / 4.0,
+    ];
+    stats.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+pub fn source_chroma_summary(images: &[InputImage]) -> BTreeMap<String, usize> {
+    let mut summary = BTreeMap::new();
+    for image in images {
+        *summary
+            .entry(
+                image
+                    .chroma
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+            )
+            .or_insert(0) += 1;
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn visual_stats_distinguish_flat_and_noisy_images() {
+        let flat = DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([128, 128, 128])));
+        let mut noisy_image = RgbImage::new(16, 16);
+        for (x, y, pixel) in noisy_image.enumerate_pixels_mut() {
+            *pixel = Rgb([if (x + y) % 2 == 0 { 0 } else { 255 }; 3]);
+        }
+        let noisy = visual_stats(&DynamicImage::ImageRgb8(noisy_image));
+        assert!(noisy.edge_density > visual_stats(&flat).edge_density);
+    }
+
+    #[test]
+    fn exhaustive_selection_uses_everything() {
+        let image = InputImage {
+            path: PathBuf::new(),
+            relative_path: PathBuf::new(),
+            size_bytes: 1,
+            width: 1,
+            height: 1,
+            sha256: "a".into(),
+            stats: VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+        };
+        let images = vec![image];
+        let (screening, validation, exhaustive) = select_benchmark_images(&images, 50, 100, 30, 70);
+        assert!(exhaustive);
+        assert_eq!(screening.len(), 1);
+        assert_eq!(validation.len(), 1);
+    }
+}

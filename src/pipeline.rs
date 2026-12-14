@@ -1,0 +1,333 @@
+use crate::codec::{CodecKind, EncoderSeed};
+use crate::input::write_canonical_png;
+use crate::tools::ToolStatus;
+use anyhow::{Context, Result, bail};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ToolPaths {
+    paths: HashMap<String, PathBuf>,
+}
+
+impl ToolPaths {
+    pub fn from_statuses(statuses: &[crate::tools::ToolStatus]) -> Self {
+        Self {
+            paths: statuses
+                .iter()
+                .filter_map(|status: &ToolStatus| {
+                    status.path.clone().map(|path| (status.name.clone(), path))
+                })
+                .collect(),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Path> {
+        self.paths
+            .get(name)
+            .map(PathBuf::as_path)
+            .ok_or_else(|| anyhow::anyhow!("required tool `{name}` is missing"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderInputMode {
+    Direct,
+    CanonicalPng,
+    CanonicalPpm,
+}
+
+pub fn encoder_input_mode(codec: CodecKind, source: &Path) -> EncoderInputMode {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let direct = match codec {
+        CodecKind::Jxl => matches!(extension.as_str(), "jpg" | "jpeg" | "png"),
+        CodecKind::Avif => matches!(extension.as_str(), "jpg" | "jpeg" | "png"),
+        CodecKind::WebP => matches!(
+            extension.as_str(),
+            "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp"
+        ),
+        CodecKind::MozJpeg => false,
+    };
+    if direct {
+        EncoderInputMode::Direct
+    } else if codec == CodecKind::MozJpeg {
+        EncoderInputMode::CanonicalPpm
+    } else {
+        EncoderInputMode::CanonicalPng
+    }
+}
+
+pub fn prepare_intermediate(
+    source: &Path,
+    mode: EncoderInputMode,
+    directory: &Path,
+) -> Result<Option<PathBuf>> {
+    match mode {
+        EncoderInputMode::Direct => Ok(None),
+        EncoderInputMode::CanonicalPng => {
+            let output = directory.join("canonical.png");
+            write_canonical_png(source, &output)?;
+            Ok(Some(output))
+        }
+        EncoderInputMode::CanonicalPpm => {
+            let png = directory.join("canonical.png");
+            write_canonical_png(source, &png)?;
+            let output = directory.join("canonical.ppm");
+            write_ppm_from_image(&png, &output)?;
+            Ok(Some(output))
+        }
+    }
+}
+
+fn write_ppm_from_image(source: &Path, destination: &Path) -> Result<()> {
+    let image = image::open(source)?.to_rgb8();
+    let mut bytes = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+    bytes.extend_from_slice(image.as_raw());
+    fs::write(destination, bytes)?;
+    Ok(())
+}
+
+pub fn encode_image(
+    seed: &EncoderSeed,
+    input: &Path,
+    output: &Path,
+    tools: &ToolPaths,
+) -> Result<Duration> {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let started = Instant::now();
+    let mut command = match seed.codec {
+        CodecKind::Jxl => {
+            let mut command = Command::new(tools.get("cjxl")?);
+            command.arg(input).arg(output).arg("--num_threads=1");
+            if seed.settings.boolean("lossless_jpeg") == Some(false) {
+                command.arg("--lossless_jpeg=0");
+                if let Some(distance) = seed.settings.number("distance") {
+                    command.arg("-d").arg(format_number(distance));
+                }
+                if let Some(effort) = seed.settings.integer("effort") {
+                    command.arg("-e").arg(effort.to_string());
+                }
+                if let Some(resampling) = seed.settings.text("resampling") {
+                    command.arg(format!("--resampling={resampling}"));
+                }
+            }
+            command
+        }
+        CodecKind::Avif => {
+            let mut command = Command::new(tools.get("avifenc")?);
+            command
+                .arg("-q")
+                .arg(seed.settings.integer("quality").unwrap_or(90).to_string())
+                .arg("-s")
+                .arg(seed.settings.integer("speed").unwrap_or(4).to_string())
+                .arg("-d")
+                .arg(seed.settings.text("depth").unwrap_or("10"))
+                .arg("-y")
+                .arg(seed.settings.text("yuv").unwrap_or("444"))
+                .arg("-j")
+                .arg("1")
+                .arg(input)
+                .arg(output);
+            command
+        }
+        CodecKind::WebP => {
+            let mut command = Command::new(tools.get("cwebp")?);
+            command
+                .arg("-q")
+                .arg(format_number(
+                    seed.settings.number("quality").unwrap_or(90.0),
+                ))
+                .arg("-m")
+                .arg(seed.settings.integer("method").unwrap_or(4).to_string())
+                .arg("-metadata")
+                .arg(seed.settings.text("metadata").unwrap_or("all"))
+                .arg(input)
+                .arg("-o")
+                .arg(output);
+            command
+        }
+        CodecKind::MozJpeg => {
+            let mut command = Command::new(tools.get("cjpeg")?);
+            command
+                .arg("-quality")
+                .arg(seed.settings.integer("quality").unwrap_or(94).to_string())
+                .arg("-sample")
+                .arg(seed.settings.text("sample").unwrap_or("1x1"))
+                .arg("-outfile")
+                .arg(output)
+                .arg(input);
+            command
+        }
+    };
+    let output_result = command
+        .output()
+        .with_context(|| format!("running {command:?}"))?;
+    if !output_result.status.success() {
+        bail!(
+            "encoder {:?} failed: {}{}",
+            command,
+            String::from_utf8_lossy(&output_result.stdout),
+            String::from_utf8_lossy(&output_result.stderr)
+        );
+    }
+    if !output.is_file() {
+        bail!("encoder {:?} did not create {}", command, output.display());
+    }
+    Ok(started.elapsed())
+}
+
+pub fn decode_for_metric(
+    codec: CodecKind,
+    encoded: &Path,
+    decoded_png: &Path,
+    apply_source_orientation: bool,
+    source: &Path,
+    tools: &ToolPaths,
+) -> Result<()> {
+    if let Some(parent) = decoded_png.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match codec {
+        CodecKind::Jxl => {
+            run(Command::new(tools.get("djxl")?)
+                .arg(encoded)
+                .arg(decoded_png)
+                .arg("--num_threads=1"))?;
+        }
+        CodecKind::Avif => {
+            run(Command::new(tools.get("avifdec")?)
+                .arg("-d")
+                .arg("16")
+                .arg(encoded)
+                .arg(decoded_png))?;
+        }
+        CodecKind::WebP => {
+            run(Command::new(tools.get("dwebp")?)
+                .arg(encoded)
+                .arg("-o")
+                .arg(decoded_png))?;
+        }
+        CodecKind::MozJpeg => {
+            let ppm = decoded_png.with_extension("ppm");
+            run(Command::new(tools.get("djpeg")?)
+                .arg("-pnm")
+                .arg("-outfile")
+                .arg(&ppm)
+                .arg(encoded))?;
+            convert_image_to_png(&ppm, decoded_png)?;
+            let _ = fs::remove_file(ppm);
+        }
+    }
+    if apply_source_orientation {
+        apply_source_orientation_to_png(source, decoded_png)?;
+    }
+    copy_source_icc(source, decoded_png)?;
+    Ok(())
+}
+
+fn convert_image_to_png(source: &Path, destination: &Path) -> Result<()> {
+    let image = image::open(source)?;
+    write_png(&image, destination, None)
+}
+
+fn apply_source_orientation_to_png(source: &Path, png: &Path) -> Result<()> {
+    let mut decoder = ImageReader::open(source)?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = image::open(png)?;
+    image.apply_orientation(orientation);
+    write_png(&image, png, None)
+}
+
+fn copy_source_icc(source: &Path, png: &Path) -> Result<()> {
+    let mut source_decoder = ImageReader::open(source)?.into_decoder()?;
+    let Some(icc) = source_decoder.icc_profile()? else {
+        return Ok(());
+    };
+    let mut png_decoder = ImageReader::open(png)?.into_decoder()?;
+    if png_decoder.icc_profile()?.is_some() {
+        return Ok(());
+    }
+    let image = image::open(png)?;
+    write_png(&image, png, Some(icc))
+}
+
+fn write_png(image: &DynamicImage, destination: &Path, icc: Option<Vec<u8>>) -> Result<()> {
+    let file = fs::File::create(destination)?;
+    let mut encoder = image::codecs::png::PngEncoder::new(file);
+    if let Some(profile) = icc {
+        let _ = encoder.set_icc_profile(profile);
+    }
+    encoder.write_image(
+        image.as_bytes(),
+        image.width(),
+        image.height(),
+        image.color().into(),
+    )?;
+    Ok(())
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let output = command
+        .output()
+        .with_context(|| format!("running {command:?}"))?;
+    if !output.status.success() {
+        bail!(
+            "{:?} failed: {}{}",
+            command,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn format_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn source_has_orientation_transform(source: &Path) -> bool {
+    let Ok(reader) = ImageReader::open(source) else {
+        return false;
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return false;
+    };
+    decoder
+        .orientation()
+        .is_ok_and(|orientation| orientation != image::metadata::Orientation::NoTransforms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mozjpeg_requires_intermediate_input() {
+        assert_eq!(
+            encoder_input_mode(CodecKind::MozJpeg, Path::new("photo.jpg")),
+            EncoderInputMode::CanonicalPpm
+        );
+        assert_eq!(
+            encoder_input_mode(CodecKind::Jxl, Path::new("photo.jpg")),
+            EncoderInputMode::Direct
+        );
+        assert_eq!(
+            encoder_input_mode(CodecKind::Avif, Path::new("image.avif")),
+            EncoderInputMode::CanonicalPng
+        );
+    }
+}
