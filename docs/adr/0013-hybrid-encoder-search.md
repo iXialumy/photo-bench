@@ -4,6 +4,8 @@ photo-bench will use a hybrid encoder-settings search. Each codec adapter define
 
 Adaptive refinement uses a bracketing-and-budget stopping rule. For each codec and fidelity view, it attempts to find passing and failing configurations around the acceptance boundary, then refines toward the smallest passing size. It stops when the boundary is sufficiently bracketed, no useful untested neighbor remains, or the configured refinement budget is exhausted. The default refinement budget is 12 additional configurations across all codecs and fidelity views, allocated adaptively rather than evenly. Refinement chooses the next primary quality setting through deterministic quality-guided interpolation inside the current bracket, using the binding constraint or score margin when one is meaningful. It falls back to midpoint bisection when no meaningful margin exists or observations are non-monotonic. Refinement does not use a random or black-box optimizer.
 
+Selection is size-first once a configuration satisfies the quality profile. Encoding time is a tie-breaker or near-tie-breaker rather than part of the primary objective. Interactive mode shows the size-versus-time Pareto frontier so the user can choose a faster configuration manually.
+
 Behavior knobs such as bit depth, chroma subsampling, progressive mode, metadata embedding, and color-profile handling are fixed during benchmarking but remain user-overridable in configuration.
 
 The search remains explicit and reproducible: every tested parameter set is recorded in full rather than hidden inside an optimizer.
