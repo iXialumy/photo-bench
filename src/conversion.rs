@@ -119,7 +119,11 @@ pub fn convert_collection(
         .chain(unmatched_sidecars.iter())
         .cloned()
         .collect();
-    check_output_collisions(output_root, &inventory.images)?;
+    check_output_collisions(
+        output_root,
+        &inventory.images,
+        codec_extension(winner.codec),
+    )?;
     let seed = EncoderSeed {
         codec: winner.codec,
         fidelity: winner.fidelity,
@@ -919,9 +923,28 @@ fn check_reserved_output_collisions(unsupported: &[UnsupportedFile]) -> Result<(
     Ok(())
 }
 
-fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<()> {
+fn check_output_collisions(
+    output_root: &Path,
+    images: &[InputImage],
+    codec_extension: &str,
+) -> Result<()> {
     let mut names: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut output_paths = Vec::new();
     for image in images {
+        let mut converted = image.relative_path.clone();
+        converted.set_extension(codec_extension);
+        let source_extension = image
+            .relative_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(codec_extension);
+        let fallback = converted.with_extension(source_extension);
+        let same_output = fallback == converted;
+        output_paths.push(converted);
+        if !same_output {
+            output_paths.push(fallback);
+        }
+
         let mut relative = image.relative_path.clone();
         // The extension is replaced later. Reserve the stem because fallback copies may preserve
         // the original extension, and both artifacts must not collide with another conversion.
@@ -930,6 +953,37 @@ fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<
             .entry(relative.to_string_lossy().to_lowercase())
             .or_default()
             .push(image.relative_path.clone());
+    }
+    output_paths.sort();
+    output_paths.dedup();
+    let nested: Vec<_> = output_paths
+        .iter()
+        .filter_map(|parent| {
+            output_paths
+                .iter()
+                .find(|child| *child != parent && child.starts_with(parent))
+                .map(|child| (parent.clone(), child.clone()))
+        })
+        .collect();
+    if !nested.is_empty() {
+        let list = nested
+            .iter()
+            .map(|(parent, child)| {
+                format!(
+                    "{} is required as a file and as a parent of {}",
+                    output_root.join(parent).display(),
+                    output_root.join(child).display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        bail!(
+            "output path collisions:
+{list}"
+        );
     }
     let collisions: Vec<_> = names
         .into_iter()
@@ -951,7 +1005,10 @@ fn check_output_collisions(output_root: &Path, images: &[InputImage]) -> Result<
             })
             .collect::<Vec<_>>()
             .join("\n");
-        bail!("output filename collisions:\n{list}");
+        bail!(
+            "output filename collisions:
+{list}"
+        );
     }
     Ok(())
 }
@@ -1242,8 +1299,34 @@ mod tests {
             chroma: None,
             has_alpha: false,
         };
-        assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")]).is_err());
-        assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")]).is_ok());
+        assert!(check_output_collisions(root, &[image("a.jpg"), image("a.png")], "avif").is_err());
+        assert!(check_output_collisions(root, &[image("a.jpg"), image("b.png")], "avif").is_ok());
+    }
+
+    #[test]
+    fn detects_output_parent_collisions() {
+        let root = Path::new("/out");
+        let image = |name: &str| InputImage {
+            path: PathBuf::from(name),
+            relative_path: PathBuf::from(name),
+            size_bytes: 1,
+            width: 1,
+            height: 1,
+            sha256: name.into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+            has_alpha: false,
+        };
+        assert!(
+            check_output_collisions(root, &[image("a.jpg"), image("a.avif/b.png")], "avif")
+                .is_err()
+        );
     }
 
     #[test]
