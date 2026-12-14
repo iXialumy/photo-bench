@@ -297,13 +297,21 @@ pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u3
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file = fs::File::create(destination)?;
-    let mut encoder = image::codecs::png::PngEncoder::new(file);
-    if let Some(profile) = icc {
-        let _ = encoder.set_icc_profile(profile);
+    let temporary = destination.with_extension("tmp");
+    let write_result = (|| {
+        let file = fs::File::create(&temporary)?;
+        let mut encoder = image::codecs::png::PngEncoder::new(file);
+        if let Some(profile) = icc {
+            let _ = encoder.set_icc_profile(profile);
+        }
+        let color = image.color().into();
+        encoder.write_image(image.as_bytes(), image.width(), image.height(), color)
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
     }
-    let color = image.color().into();
-    encoder.write_image(image.as_bytes(), image.width(), image.height(), color)?;
+    fs::rename(&temporary, destination)?;
     Ok((image.width(), image.height()))
 }
 
