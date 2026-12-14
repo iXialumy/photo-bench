@@ -870,9 +870,14 @@ mod tests {
         writer.write_image_data(&pixels).unwrap();
         drop(writer);
 
+        let control = directory.path().join("control.png");
+        write_gamma_png(&control, 100_000, [200, 100, 50]);
         let (image, _, _) = decode_source_image(&source).unwrap();
-        let rgb = image.to_rgb8();
-        assert_ne!(rgb.as_raw()[..3], [200, 100, 50]);
+        let (control, _, _) = decode_source_image(&control).unwrap();
+        assert_ne!(
+            image.to_rgb8().as_raw()[..3],
+            control.to_rgb8().as_raw()[..3]
+        );
     }
 
     #[test]
