@@ -275,6 +275,7 @@ fn resume_conversion(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_one(
     image: &InputImage,
     input_root: &Path,
@@ -465,7 +466,7 @@ fn metadata_warnings(
     let source_tags = exiftool_tags(source, tools)?;
     let output_tags = exiftool_tags(output, tools)?;
     let mut warnings = Vec::new();
-    for (tag, _) in &source_tags {
+    for tag in source_tags.keys() {
         if matches!(
             tag.as_str(),
             "SourceFile" | "Orientation" | "ProfileDescription"
