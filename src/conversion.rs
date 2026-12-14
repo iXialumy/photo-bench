@@ -80,6 +80,7 @@ pub struct ConversionReport {
     pub unexpected_output_files: Vec<PathBuf>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn convert_collection(
     input_root: &Path,
     output_root: &Path,
