@@ -46,6 +46,8 @@ struct ConversionStateEntry {
     action: String,
     #[serde(default)]
     output_sha256: String,
+    #[serde(default)]
+    previous_output_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,7 +168,10 @@ pub fn convert_collection(
         if let Some(entry) = state.entries.get(&key)
             && entry.source_sha256 == image.sha256
             && entry.output.is_file()
-            && sha256_file(&entry.output).is_ok_and(|hash| hash != entry.output_sha256)
+            && sha256_file(&entry.output).is_ok_and(|hash| {
+                hash != entry.output_sha256
+                    && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
+            })
         {
             bail!(
                 "refusing to overwrite modified conversion output {}",
@@ -189,6 +194,11 @@ pub fn convert_collection(
                         output: conversion.output.clone(),
                         action: conversion.action.clone(),
                         output_sha256: output_sha256.to_string(),
+                        previous_output_sha256: conversion
+                            .output
+                            .is_file()
+                            .then(|| sha256_file(&conversion.output).ok())
+                            .flatten(),
                     },
                 );
                 write_conversion_state(&state_path, &state)
