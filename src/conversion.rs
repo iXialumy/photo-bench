@@ -42,6 +42,8 @@ struct ConversionStateEntry {
     source_sha256: String,
     output: PathBuf,
     action: String,
+    #[serde(default)]
+    output_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,17 +154,19 @@ pub fn convert_collection(
         let converted = if let Some(entry) = state.entries.get(&key).cloned()
             && entry.source_sha256 == image.sha256
             && entry.output.is_file()
+            && sha256_file(&entry.output).is_ok_and(|hash| hash == entry.output_sha256)
         {
             resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
         } else {
             let key = key.clone();
-            let mut record = |conversion: &FileConversion| {
+            let mut record = |conversion: &FileConversion, output_sha256: &str| {
                 state.entries.insert(
                     key.clone(),
                     ConversionStateEntry {
                         source_sha256: image.sha256.clone(),
                         output: conversion.output.clone(),
                         action: conversion.action.clone(),
+                        output_sha256: output_sha256.to_string(),
                     },
                 );
                 write_conversion_state(&state_path, &state)
@@ -298,7 +302,7 @@ fn convert_one(
     profile: &QualityProfile,
     tools: &ToolPaths,
     options: ConversionOptions,
-    before_publish: &mut dyn FnMut(&FileConversion) -> Result<()>,
+    before_publish: &mut dyn FnMut(&FileConversion, &str) -> Result<()>,
 ) -> Result<FileConversion> {
     let extension = codec_extension(seed.codec);
     let mut relative = image.relative_path.clone();
@@ -402,7 +406,8 @@ fn convert_one(
         metadata_warnings,
         verification,
     };
-    before_publish(&conversion)?;
+    let output_sha256 = sha256_file(&staged_output)?;
+    before_publish(&conversion, &output_sha256)?;
     fs::rename(&staged_output, &output_path)?;
     let _ = fs::remove_dir_all(&workdir);
     Ok(conversion)
