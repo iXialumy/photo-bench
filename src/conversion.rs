@@ -246,8 +246,14 @@ fn resume_conversion(
     let verification = verify_output(image, &entry.output, codec, tools)?;
     let direct_input = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
         || entry.action == "copied-original";
-    let metadata_warnings =
-        metadata_warnings(&image.path, &entry.output, direct_input, codec, tools)?;
+    let metadata_warnings = metadata_warnings(
+        &image.path,
+        &entry.output,
+        direct_input,
+        codec,
+        tools,
+        options.remove_gps,
+    )?;
     if options.strict_metadata && !metadata_warnings.is_empty() {
         bail!(
             "strict metadata verification failed for {}: {}",
@@ -358,6 +364,7 @@ fn convert_one(
         mode == EncoderInputMode::Direct || use_original,
         seed.codec,
         tools,
+        options.remove_gps,
     )?;
     metadata_warnings.extend(copy_warnings);
     if options.strict_metadata && !metadata_warnings.is_empty() {
@@ -453,28 +460,52 @@ fn metadata_warnings(
     direct_input: bool,
     codec: CodecKind,
     tools: &ToolPaths,
+    remove_gps: bool,
 ) -> Result<Vec<String>> {
     let source_tags = exiftool_tags(source, tools)?;
     let output_tags = exiftool_tags(output, tools)?;
     let mut warnings = Vec::new();
-    for tag in ["Make", "Model", "DateTimeOriginal"] {
-        if source_tags.contains_key(tag) && !output_tags.contains_key(tag) {
-            warnings.push(format!("missing {tag}"));
+    for (tag, _) in &source_tags {
+        if matches!(
+            tag.as_str(),
+            "SourceFile" | "Orientation" | "ProfileDescription"
+        ) || (remove_gps && tag.starts_with("GPS"))
+        {
+            continue;
         }
+        if !output_tags.contains_key(tag) {
+            warnings.push(format!("missing EXIF {tag}"));
+        }
+    }
+    if let (Some(source_profile), Some(output_profile)) = (
+        source_tags.get("ProfileDescription"),
+        output_tags.get("ProfileDescription"),
+    ) && source_profile != output_profile
+    {
+        warnings.push("color profile changed".to_string());
     }
     if source_tags.contains_key("ProfileDescription")
         && !output_tags.contains_key("ProfileDescription")
-        && !(codec == CodecKind::Jxl && jxl_color_encoding_present(output, tools))
     {
-        warnings.push("missing ProfileDescription".to_string());
+        let intrinsic_srgb = codec == CodecKind::Jxl
+            && source_tags
+                .get("ProfileDescription")
+                .is_some_and(|profile| profile.to_ascii_lowercase().contains("srgb"))
+            && jxl_color_encoding_present(output, tools);
+        if !intrinsic_srgb {
+            warnings.push("missing ProfileDescription".to_string());
+        }
     }
     if direct_input {
-        if let (Some(source), Some(output)) = (
+        match (
             source_tags.get("Orientation"),
             output_tags.get("Orientation"),
-        ) && source != output
-        {
-            warnings.push("orientation changed".to_string());
+        ) {
+            (Some(source), Some(output)) if source != output => {
+                warnings.push("orientation changed".to_string());
+            }
+            (Some(_), None) => warnings.push("missing Orientation".to_string()),
+            _ => {}
         }
     } else if output_tags
         .get("Orientation")
@@ -499,10 +530,7 @@ fn jxl_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
 fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, String>> {
     let output = Command::new(tools.get("exiftool")?)
         .arg("-json")
-        .arg("-Orientation")
-        .arg("-Make")
-        .arg("-Model")
-        .arg("-DateTimeOriginal")
+        .arg("-EXIF:all")
         .arg("-ProfileDescription")
         .arg(path)
         .output()?;
@@ -516,7 +544,15 @@ fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, Strin
         .next()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_string())))
+        .map(|(key, value)| {
+            (
+                key,
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string()),
+            )
+        })
         .collect())
 }
 
