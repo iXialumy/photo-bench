@@ -353,7 +353,7 @@ fn convert_one(
     let mut metadata_warnings = metadata_warnings(
         &image.path,
         &staged_output,
-        mode == EncoderInputMode::Direct,
+        mode == EncoderInputMode::Direct || use_original,
         seed.codec,
         tools,
     )?;
