@@ -404,45 +404,45 @@ fn evaluate_one_inner(
     let variant_id = variant_id(seed, image);
     let variant_dir = stage_dir.join(&variant_id);
     fs::create_dir_all(&variant_dir)?;
-    let mode = encoder_input_mode(seed.codec, &image.path);
-    let intermediate = prepare_intermediate(&image.path, mode, &variant_dir)?;
-    let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
-    let extension = match seed.codec {
-        CodecKind::Jxl => "jxl",
-        CodecKind::Avif => "avif",
-        CodecKind::WebP => "webp",
-        CodecKind::MozJpeg => "jpg",
-    };
-    let encoded = variant_dir.join(format!("output.{extension}"));
-    let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
-    let metrics = if seed.settings.boolean("lossless_jpeg") == Some(true) {
-        // Lossless JPEG transcoding preserves the JPEG reconstruction exactly. Decoder implementations
-        // can differ by tiny rounding amounts, so pixel-metric comparisons would measure the decoder
-        // rather than the transcode.
-        crate::metrics::MetricValues {
-            ssimulacra2: 100.0,
-            butteraugli_max: 0.0,
-            butteraugli_pnorm: 0.0,
-        }
-    } else {
-        let decoded = variant_dir.join("decoded.png");
-        let apply_orientation = mode == crate::pipeline::EncoderInputMode::Direct
-            && matches!(seed.codec, CodecKind::WebP | CodecKind::MozJpeg)
-            && source_has_orientation_transform(&image.path);
-        decode_for_metric(
-            seed.codec,
-            &encoded,
-            &decoded,
-            apply_orientation,
-            &image.path,
-            tools,
-        )?;
-        let reference = references
-            .get(&image.sha256)
-            .ok_or_else(|| anyhow::anyhow!("missing canonical reference"))?;
-        measure(reference, &decoded, tools)?
-    };
     let result = (|| {
+        let mode = encoder_input_mode(seed.codec, &image.path);
+        let intermediate = prepare_intermediate(&image.path, mode, &variant_dir)?;
+        let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
+        let extension = match seed.codec {
+            CodecKind::Jxl => "jxl",
+            CodecKind::Avif => "avif",
+            CodecKind::WebP => "webp",
+            CodecKind::MozJpeg => "jpg",
+        };
+        let encoded = variant_dir.join(format!("output.{extension}"));
+        let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
+        let metrics = if seed.settings.boolean("lossless_jpeg") == Some(true) {
+            // Lossless JPEG transcoding preserves the JPEG reconstruction exactly. Decoder implementations
+            // can differ by tiny rounding amounts, so pixel-metric comparisons would measure the decoder
+            // rather than the transcode.
+            crate::metrics::MetricValues {
+                ssimulacra2: 100.0,
+                butteraugli_max: 0.0,
+                butteraugli_pnorm: 0.0,
+            }
+        } else {
+            let decoded = variant_dir.join("decoded.png");
+            let apply_orientation = mode == crate::pipeline::EncoderInputMode::Direct
+                && matches!(seed.codec, CodecKind::WebP | CodecKind::MozJpeg)
+                && source_has_orientation_transform(&image.path);
+            decode_for_metric(
+                seed.codec,
+                &encoded,
+                &decoded,
+                apply_orientation,
+                &image.path,
+                tools,
+            )?;
+            let reference = references
+                .get(&image.sha256)
+                .ok_or_else(|| anyhow::anyhow!("missing canonical reference"))?;
+            measure(reference, &decoded, tools)?
+        };
         let output_size = fs::metadata(&encoded)?.len();
         Ok((encode_ms, output_size, metrics))
     })();
