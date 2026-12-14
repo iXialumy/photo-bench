@@ -79,6 +79,7 @@ pub struct MetricConstraint {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BoolExpr {
+    Accept,
     Constraint(String),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -88,6 +89,7 @@ pub enum BoolExpr {
 impl BoolExpr {
     pub fn evaluate(&self, outcomes: &HashMap<String, bool>) -> Result<bool> {
         match self {
+            Self::Accept => Ok(true),
             Self::Constraint(id) => outcomes
                 .get(id)
                 .copied()
@@ -100,6 +102,7 @@ impl BoolExpr {
 
     pub fn referenced_constraints(&self) -> Vec<&str> {
         match self {
+            Self::Accept => Vec::new(),
             Self::Constraint(id) => vec![id.as_str()],
             Self::And(left, right) | Self::Or(left, right) => left
                 .referenced_constraints()
@@ -207,7 +210,7 @@ impl QualityProfile {
         let gate = gate.unwrap_or_else(|| {
             let mut iter = constraints.iter();
             match (iter.next(), iter.next()) {
-                (None, _) => BoolExpr::Constraint("accept".to_string()),
+                (None, _) => BoolExpr::Accept,
                 (Some(first), None) => BoolExpr::Constraint(first.id.clone()),
                 (Some(first), Some(second)) => {
                     let mut expr = BoolExpr::And(
@@ -491,6 +494,18 @@ mod tests {
             ("c".to_string(), false),
         ]);
         assert!(expression.evaluate(&outcomes).unwrap());
+    }
+
+    #[test]
+    fn weighted_only_profile_uses_accepting_gate() {
+        let profile = QualityProfile::parse(
+            r##"profile "weighted" {
+  weight "ssimulacra2" statistic="mean" weight=1.0 low=80.0 high=100.0 direction="higher"
+}"##,
+        )
+        .unwrap();
+        assert!(profile.constraints.is_empty());
+        assert!(profile.gate.evaluate(&HashMap::new()).unwrap());
     }
 
     #[test]
