@@ -74,6 +74,7 @@ A benchmark workdir is resumable. Conversion also keeps per-file state in the ou
 ## Behavior summary
 
 - Inputs: JPEG, PNG, WebP, AVIF, and TIFF. Animated images, multi-page TIFFs, and floating-point decoded inputs are classified as unsupported rather than silently flattened.
+- PNG `gAMA` and `cHRM` color metadata is color-managed into canonical sRGB pixels before benchmarking or conversion when no higher-precedence ICC or sRGB metadata is present.
 - Codec adapters: JPEG XL, AVIF, WebP, and MozJPEG.
 - Metrics: SSIMULACRA2 and Butteraugli.
 - Collections of 50 or fewer supported images are benchmarked exhaustively; larger collections use deterministic screening and validation samples.

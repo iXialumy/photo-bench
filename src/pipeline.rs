@@ -72,9 +72,17 @@ pub fn encoder_input_mode(codec: CodecKind, source: &Path) -> EncoderInputMode {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let direct = match codec {
-        CodecKind::Jxl => matches!(extension.as_str(), "jpg" | "jpeg" | "png"),
+        CodecKind::Jxl => {
+            matches!(extension.as_str(), "jpg" | "jpeg")
+                || (extension.as_str() == "png"
+                    && !crate::input::png_needs_color_normalization(source))
+        }
         CodecKind::Avif => matches!(extension.as_str(), "jpg" | "jpeg"),
-        CodecKind::WebP => matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp"),
+        CodecKind::WebP => {
+            matches!(extension.as_str(), "jpg" | "jpeg" | "webp")
+                || (extension.as_str() == "png"
+                    && !crate::input::png_needs_color_normalization(source))
+        }
         CodecKind::MozJpeg => false,
     };
     if direct {
@@ -397,6 +405,29 @@ pub fn source_has_orientation_transform(source: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamma_pngs_require_normalized_intermediate_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("gamma.png");
+        let file = std::fs::File::create(&source).unwrap();
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(100_000));
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[128; 8 * 8 * 3]).unwrap();
+        drop(writer);
+
+        assert_eq!(
+            encoder_input_mode(CodecKind::WebP, &source),
+            EncoderInputMode::CanonicalPng
+        );
+        assert_eq!(
+            encoder_input_mode(CodecKind::Jxl, &source),
+            EncoderInputMode::CanonicalPng
+        );
+    }
 
     #[test]
     fn mozjpeg_requires_intermediate_input() {

@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader};
+use moxcms::{
+    Chromaticity, ColorPrimaries, ColorProfile, Layout, TransformOptions, XyY, curve_from_gamma,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -113,6 +116,157 @@ pub fn scan_collection_excluding(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PngColorMetadata {
+    gamma_scaled: Option<u32>,
+    chromaticities: Option<png::SourceChromaticities>,
+    srgb: bool,
+    has_icc: bool,
+}
+
+impl PngColorMetadata {
+    fn requires_normalization(self) -> bool {
+        if self.has_icc || self.srgb {
+            return false;
+        }
+        let has_gamma = self.gamma_scaled.is_some();
+        let nonstandard_chromaticities = self.chromaticities.is_some_and(|chromaticities| {
+            !scaled_point_eq(chromaticities.white, (31_270, 32_900))
+                || !scaled_point_eq(chromaticities.red, (64_000, 33_000))
+                || !scaled_point_eq(chromaticities.green, (30_000, 60_000))
+                || !scaled_point_eq(chromaticities.blue, (15_000, 6_000))
+        });
+        has_gamma || nonstandard_chromaticities
+    }
+}
+
+fn scaled_point_eq(actual: (png::ScaledFloat, png::ScaledFloat), expected: (u32, u32)) -> bool {
+    actual.0.into_scaled() == expected.0 && actual.1.into_scaled() == expected.1
+}
+
+fn png_color_metadata(path: &Path) -> Result<Option<PngColorMetadata>> {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)
+        .with_context(|| format!("opening PNG color metadata {}", path.display()))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_ignore_text_chunk(true);
+    let reader = decoder
+        .read_info()
+        .with_context(|| format!("reading PNG color metadata {}", path.display()))?;
+    let info = reader.info();
+    Ok(Some(PngColorMetadata {
+        gamma_scaled: info.gamma().map(png::ScaledFloat::into_scaled),
+        chromaticities: info.chromaticities(),
+        srgb: info.srgb.is_some(),
+        has_icc: info.icc_profile.is_some(),
+    }))
+}
+
+pub(crate) fn png_needs_color_normalization(path: &Path) -> bool {
+    png_color_metadata(path)
+        .ok()
+        .flatten()
+        .is_some_and(PngColorMetadata::requires_normalization)
+}
+
+fn chromaticity(point: (png::ScaledFloat, png::ScaledFloat)) -> Chromaticity {
+    Chromaticity::new(point.0.into_value(), point.1.into_value())
+}
+
+fn validate_chromaticity(
+    label: &str,
+    point: (png::ScaledFloat, png::ScaledFloat),
+    require_positive_y: bool,
+) -> Result<()> {
+    let x = point.0.into_value();
+    let y = point.1.into_value();
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x + y > 1.000_001
+        || (require_positive_y && y == 0.0)
+    {
+        bail!("invalid PNG {label} chromaticity ({x}, {y})");
+    }
+    Ok(())
+}
+
+fn png_source_profile(metadata: PngColorMetadata) -> Result<ColorProfile> {
+    let mut profile = ColorProfile::new_srgb();
+    if let Some(chromaticities) = metadata.chromaticities {
+        validate_chromaticity("white point", chromaticities.white, true)?;
+        validate_chromaticity("red primary", chromaticities.red, false)?;
+        validate_chromaticity("green primary", chromaticities.green, false)?;
+        validate_chromaticity("blue primary", chromaticities.blue, false)?;
+        let white = chromaticities.white;
+        profile.update_rgb_colorimetry(
+            XyY {
+                x: f64::from(white.0.into_value()),
+                y: f64::from(white.1.into_value()),
+                yb: 1.0,
+            },
+            ColorPrimaries {
+                red: chromaticity(chromaticities.red),
+                green: chromaticity(chromaticities.green),
+                blue: chromaticity(chromaticities.blue),
+            },
+        );
+    }
+    if let Some(gamma_scaled) = metadata.gamma_scaled {
+        let png_gamma = gamma_scaled as f32 / 100_000.0;
+        if !(png_gamma.is_finite() && png_gamma > 0.0) {
+            bail!("invalid PNG gamma value {gamma_scaled}");
+        }
+        let curve = curve_from_gamma(1.0 / png_gamma);
+        profile.red_trc = Some(curve.clone());
+        profile.green_trc = Some(curve.clone());
+        profile.blue_trc = Some(curve);
+        profile.cicp = None;
+    }
+    Ok(profile)
+}
+
+fn srgb_icc_profile() -> Result<Vec<u8>> {
+    ColorProfile::new_srgb()
+        .encode()
+        .context("encoding canonical sRGB ICC profile")
+}
+
+fn normalize_png_color(image: &DynamicImage, metadata: PngColorMetadata) -> Result<DynamicImage> {
+    let source_profile = png_source_profile(metadata)?;
+    let destination_profile = ColorProfile::new_srgb();
+    let options = TransformOptions::default();
+    let (width, height) = (image.width(), image.height());
+    if image.color().has_alpha() {
+        let source = image.to_rgba16();
+        let mut destination = vec![0; source.as_raw().len()];
+        source_profile
+            .create_transform_16bit(Layout::Rgba, &destination_profile, Layout::Rgba, options)?
+            .transform(source.as_raw(), &mut destination)
+            .context("transforming PNG color to sRGB")?;
+        ImageBuffer::from_raw(width, height, destination)
+            .map(DynamicImage::ImageRgba16)
+            .context("creating normalized 16-bit RGBA image")
+    } else {
+        let source = image.to_rgb16();
+        let mut destination = vec![0; source.as_raw().len()];
+        source_profile
+            .create_transform_16bit(Layout::Rgb, &destination_profile, Layout::Rgb, options)?
+            .transform(source.as_raw(), &mut destination)
+            .context("transforming PNG color to sRGB")?;
+        ImageBuffer::from_raw(width, height, destination)
+            .map(DynamicImage::ImageRgb16)
+            .context("creating normalized 16-bit RGB image")
+    }
+}
+
 pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>, bool)> {
     let extension = path
         .extension()
@@ -160,9 +314,15 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
         .with_context(|| format!("opening {}", path.display()))?
         .into_decoder()?;
     let orientation = decoder.orientation()?;
-    let icc = decoder.icc_profile()?;
+    let mut icc = decoder.icc_profile()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
+    if let Some(metadata) = png_color_metadata(path)?
+        && metadata.requires_normalization()
+    {
+        image = normalize_png_color(&image, metadata)?;
+        icc = Some(srgb_icc_profile()?);
+    }
     Ok((image, icc, false))
 }
 
@@ -617,6 +777,113 @@ pub fn source_chroma_summary(images: &[InputImage]) -> BTreeMap<String, usize> {
 mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
+
+    fn write_gamma_png(path: &Path, gamma_scaled: u32, pixel: [u8; 3]) {
+        let file = fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(gamma_scaled));
+        let mut writer = encoder.write_header().unwrap();
+        let mut pixels = Vec::new();
+        for _ in 0..64 {
+            pixels.extend_from_slice(&pixel);
+        }
+        writer.write_image_data(&pixels).unwrap();
+    }
+
+    #[test]
+    fn png_linear_gamma_is_normalized_to_srgb() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("linear.png");
+        write_gamma_png(&source, 100_000, [128, 128, 128]);
+        let (image, icc, _) = decode_source_image(&source).unwrap();
+        let rgb = image.to_rgb8();
+        assert!(
+            (187..=189).contains(&rgb.as_raw()[0]),
+            "{}",
+            rgb.as_raw()[0]
+        );
+        assert!(icc.is_some());
+    }
+
+    #[test]
+    fn color_normalized_canonical_png_carries_valid_srgb_icc() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("linear.png");
+        let canonical = directory.path().join("canonical.png");
+        write_gamma_png(&source, 100_000, [128, 128, 128]);
+        write_canonical_png(&source, &canonical).unwrap();
+
+        let file = fs::File::open(&canonical).unwrap();
+        let reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .unwrap();
+        let icc = reader.info().icc_profile.as_ref().unwrap();
+        assert!(ColorProfile::new_from_slice(icc).is_ok());
+        let image = image::open(&canonical).unwrap();
+        assert!(matches!(image.color(), image::ColorType::Rgb16));
+    }
+
+    #[test]
+    fn png_color_normalization_preserves_alpha() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("alpha.png");
+        let file = fs::File::create(&source).unwrap();
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(100_000));
+        let mut writer = encoder.write_header().unwrap();
+        let mut pixels = Vec::new();
+        for _ in 0..64 {
+            pixels.extend_from_slice(&[128, 128, 128, 137]);
+        }
+        writer.write_image_data(&pixels).unwrap();
+        drop(writer);
+
+        let (image, _, _) = decode_source_image(&source).unwrap();
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.as_raw()[3], 137);
+    }
+
+    #[test]
+    fn png_chromaticities_affect_color_normalization() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("chromaticities.png");
+        let file = fs::File::create(&source).unwrap();
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(100_000));
+        encoder.set_source_chromaticities(png::SourceChromaticities::new(
+            (0.3127, 0.3290),
+            (0.30, 0.60),
+            (0.64, 0.33),
+            (0.15, 0.06),
+        ));
+        let mut writer = encoder.write_header().unwrap();
+        let mut pixels = Vec::new();
+        for _ in 0..64 {
+            pixels.extend_from_slice(&[200, 100, 50]);
+        }
+        writer.write_image_data(&pixels).unwrap();
+        drop(writer);
+
+        let (image, _, _) = decode_source_image(&source).unwrap();
+        let rgb = image.to_rgb8();
+        assert_ne!(rgb.as_raw()[..3], [200, 100, 50]);
+    }
+
+    #[test]
+    fn png_power_law_gamma_is_normalized_to_srgb_transfer() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("standard.png");
+        write_gamma_png(&source, 45_455, [10, 10, 10]);
+        let (image, _, _) = decode_source_image(&source).unwrap();
+        let rgb = image.to_rgb8();
+        assert!((2..=4).contains(&rgb.as_raw()[0]), "{}", rgb.as_raw()[0]);
+    }
 
     #[test]
     fn visual_stats_distinguish_flat_and_noisy_images() {
