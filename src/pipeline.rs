@@ -95,6 +95,30 @@ fn write_ppm_from_image(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn write_icc_sidecar(input: &Path, output: &Path) -> Result<Option<PathBuf>> {
+    let icc_input = if input
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ppm"))
+    {
+        input.with_extension("png")
+    } else {
+        input.to_path_buf()
+    };
+    let Ok(reader) = ImageReader::open(&icc_input) else {
+        return Ok(None);
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Ok(None);
+    };
+    let Ok(Some(icc)) = decoder.icc_profile() else {
+        return Ok(None);
+    };
+    let icc_path = output.with_extension("icc");
+    fs::write(&icc_path, icc)?;
+    Ok(Some(icc_path))
+}
+
 pub fn encode_image(
     seed: &EncoderSeed,
     input: &Path,
@@ -115,16 +139,10 @@ pub fn encode_image(
             if seed.settings.boolean("lossless_jpeg") == Some(true) {
                 command.arg("--lossless_jpeg=1");
             }
-            if let Ok(reader) = ImageReader::open(input) {
-                if let Ok(mut decoder) = reader.into_decoder() {
-                    if let Ok(Some(icc)) = decoder.icc_profile() {
-                        let icc_path = output.with_extension("icc");
-                        fs::write(&icc_path, icc)?;
-                        command
-                            .arg("-x")
-                            .arg(format!("icc_pathname={}", icc_path.display()));
-                    }
-                }
+            if let Some(icc_path) = write_icc_sidecar(input, output)? {
+                command
+                    .arg("-x")
+                    .arg(format!("icc_pathname={}", icc_path.display()));
             }
             if seed.settings.boolean("lossless_jpeg") == Some(false) {
                 command.arg("--lossless_jpeg=0");
@@ -175,6 +193,9 @@ pub fn encode_image(
         }
         CodecKind::MozJpeg => {
             let mut command = Command::new(tools.get("cjpeg")?);
+            if let Some(icc_path) = write_icc_sidecar(input, output)? {
+                command.arg("-icc").arg(icc_path);
+            }
             command
                 .arg("-quality")
                 .arg(seed.settings.integer("quality").unwrap_or(94).to_string())
