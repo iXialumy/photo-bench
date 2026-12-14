@@ -559,7 +559,10 @@ fn convert_one(
     };
     let output_sha256 = sha256_file(&staged_output)?;
     before_publish(&conversion, &output_sha256)?;
-    fs::rename(&staged_output, &output_path)?;
+    if fs::rename(&staged_output, &output_path).is_err() {
+        copy_file_preserving_times(&staged_output, &output_path)?;
+        let _ = fs::remove_file(&staged_output);
+    }
     let _ = fs::remove_dir_all(&workdir);
     Ok(conversion)
 }
