@@ -3,7 +3,7 @@ use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
 use crate::input::{InputImage, UnsupportedFile, scan_collection};
 use crate::pipeline::{
     EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
-    prepare_intermediate,
+    prepare_intermediate, source_has_orientation_transform,
 };
 use crate::profile::QualityProfile;
 use anyhow::{Context, Result, bail};
@@ -455,7 +455,17 @@ fn verify_output(
         oriented_dimensions(output)?
     } else {
         let decoded = output.with_extension("verify.png");
-        decode_for_metric(codec, output, &decoded, false, &image.path, tools)?;
+        let apply_orientation = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
+            && matches!(codec, CodecKind::WebP | CodecKind::MozJpeg)
+            && source_has_orientation_transform(&image.path);
+        decode_for_metric(
+            codec,
+            output,
+            &decoded,
+            apply_orientation,
+            &image.path,
+            tools,
+        )?;
         let dimensions = image::image_dimensions(&decoded)?;
         let _ = fs::remove_file(decoded);
         dimensions
