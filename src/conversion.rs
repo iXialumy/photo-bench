@@ -103,6 +103,7 @@ pub fn convert_collection(
     {
         bail!("input and output directories must not overlap");
     }
+    let output_root = output_canonical.as_path();
     let inventory = scan_collection(input_root)?;
     if inventory.images.is_empty() {
         bail!("no supported input images found");
