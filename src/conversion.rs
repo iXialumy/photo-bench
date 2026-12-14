@@ -328,7 +328,7 @@ fn write_conversion_state(path: &Path, state: &ConversionState) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("tmp");
+    let temporary = unique_temporary_path(path);
     write_new_file(&temporary, serde_json::to_string_pretty(state)?.as_bytes())?;
     fs::rename(&temporary, path)?;
     Ok(())
@@ -999,11 +999,7 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file_name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("output");
-    let temporary = destination.with_file_name(format!(".{file_name}.photo-bench-tmp"));
+    let temporary = unique_temporary_path(destination);
     let result = (|| {
         let metadata = fs::metadata(source)?;
         let mut input = fs::File::open(source)?;
@@ -1021,25 +1017,31 @@ fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
     result
 }
 
+fn unique_temporary_path(destination: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let file_name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    destination.with_file_name(format!(
+        ".{file_name}.photo-bench-{}-{nanos}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 fn write_new_file(path: &Path, contents: &[u8]) -> Result<fs::File> {
     use std::io::Write;
-    if symlink_metadata_or_missing(path)?.is_some() {
-        fs::remove_file(path)?;
-    }
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
         .open(path)?;
     file.write_all(contents)?;
     Ok(file)
-}
-
-fn symlink_metadata_or_missing(path: &Path) -> Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn copy_file_times(source: &Path, destination: &Path) -> Result<()> {
