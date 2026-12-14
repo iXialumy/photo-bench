@@ -8,7 +8,7 @@ use photo_bench::input::scan_collection;
 use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::QualityProfile;
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -359,6 +359,30 @@ fn write_benchmark_summary(workdir: &Path, outcome: &BenchmarkOutcome) -> Result
         ));
     }
     std::fs::write(workdir.join("benchmark-report.csv"), csv)?;
+    let rows = outcome
+        .validation_evaluations
+        .iter()
+        .map(|evaluation| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{:.0}</td><td>{:.0}</td><td>{:.2}</td><td>{:.2}</td><td>{:.3}</td><td>{}</td></tr>",
+                evaluation.codec,
+                evaluation.fidelity,
+                serde_json::to_string(&evaluation.settings).unwrap_or_default(),
+                evaluation.average_output_size,
+                evaluation.average_encode_ms,
+                evaluation.ssimulacra2_mean,
+                evaluation.ssimulacra2_p05,
+                evaluation.butteraugli_max,
+                evaluation.passes
+            )
+        })
+        .collect::<String>();
+    std::fs::write(
+        workdir.join("benchmark-report.html"),
+        format!(
+            "<!doctype html><meta charset=utf-8><title>photo-bench benchmark report</title><h1>photo-bench benchmark report</h1><table border=1><tr><th>codec</th><th>fidelity</th><th>settings</th><th>avg bytes</th><th>avg encode ms</th><th>ssim mean</th><th>ssim p05</th><th>butter max</th><th>pass</th></tr>{rows}</table>"
+        ),
+    )?;
     Ok(())
 }
 
@@ -570,6 +594,16 @@ fn choose_interactively(
         .iter()
         .filter(|evaluation| evaluation.passes)
         .collect();
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let candidates: Vec<_> = passing
+            .iter()
+            .map(|evaluation| (*evaluation).clone())
+            .collect();
+        if let Ok(Some(index)) = photo_bench::ui::pick_candidate(&candidates) {
+            return Ok(candidates[index].clone());
+        }
+        return Ok(automatic_winner);
+    }
     println!("passing candidates:");
     for (index, evaluation) in passing.iter().enumerate() {
         println!(

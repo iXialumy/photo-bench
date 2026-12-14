@@ -6,8 +6,9 @@ use crate::pipeline::{
     ToolPaths, decode_for_metric, encode_image, encoder_input_mode, prepare_intermediate,
     source_has_orientation_transform,
 };
-use crate::profile::{MetricStat, QualityProfile};
+use crate::profile::{MetricStat, QualityProfile, RequirementStrength};
 use anyhow::{Context, Result, bail};
+use indicatif::ProgressBar;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,6 +113,14 @@ pub fn run_benchmark(
     {
         seeds.push(crate::codec::jpeg_xl_lossless_seed());
     }
+
+    seeds.retain(|seed| {
+        fidelity_allowed(profile, seed.fidelity)
+            || profile
+                .fidelity
+                .iter()
+                .all(|requirement| requirement.strength != RequirementStrength::Required)
+    });
 
     let mut measurements = evaluate_seeds(
         &seeds,
@@ -252,10 +261,20 @@ fn evaluate_seeds(
         Stage::Screening => "screening",
         Stage::Validation => "validation",
     });
+    let progress = ProgressBar::new(tasks.len() as u64);
+    progress.set_message(match stage {
+        Stage::Screening => "screening encodes",
+        Stage::Validation => "validation encodes",
+    });
     let mut measured: Vec<_> = tasks
         .par_iter()
-        .map(|(seed, image)| evaluate_one(seed, image, stage, references, &stage_dir, tools))
+        .map(|(seed, image)| {
+            let result = evaluate_one(seed, image, stage, references, &stage_dir, tools);
+            progress.inc(1);
+            result
+        })
         .collect();
+    progress.finish_and_clear();
     measured.extend(reused);
     Ok(measured)
 }
@@ -422,7 +441,8 @@ fn evaluate_group(
             constraint.op.compare(value, constraint.value),
         );
     }
-    let passes = !successful.is_empty()
+    let passes = fidelity_allowed(profile, fidelity)
+        && !successful.is_empty()
         && group.iter().all(|measurement| measurement.error.is_none())
         && profile.gate.evaluate(&outcomes).unwrap_or(false);
     let total_output_size: u64 = successful
@@ -449,6 +469,22 @@ fn evaluate_group(
             .unwrap_or(f64::NAN),
         passes,
     }
+}
+
+fn fidelity_allowed(profile: &QualityProfile, fidelity: FidelityClass) -> bool {
+    profile
+        .fidelity
+        .iter()
+        .filter(|requirement| {
+            requirement.dimension == "chroma"
+                && requirement.strength == RequirementStrength::Required
+        })
+        .all(|requirement| match (requirement.class.as_str(), fidelity) {
+            ("full-chroma", FidelityClass::FullChroma) => true,
+            ("quarter-chroma", FidelityClass::QuarterChroma) => true,
+            ("source-exact", FidelityClass::SourceExact) => true,
+            _ => false,
+        })
 }
 
 fn statistic(values: &[f64], statistic: &MetricStat) -> Option<f64> {

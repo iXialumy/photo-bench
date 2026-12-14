@@ -9,3 +9,4 @@ pub mod db;
 pub mod input;
 pub mod metrics;
 pub mod pipeline;
+pub mod ui;
