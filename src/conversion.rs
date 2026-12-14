@@ -745,6 +745,7 @@ impl Drop for RemoveDirOnDrop {
 
 fn file_has_location_metadata(source: &Path, tools: &ToolPaths) -> Result<bool> {
     let result = Command::new(tools.get("exiftool")?)
+        .arg("-ee")
         .arg("-s3")
         .arg("-gps*")
         .arg("-location*gps*")
@@ -782,6 +783,9 @@ fn copy_redacted_file(source: &Path, destination: &Path, tools: &ToolPaths) -> R
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+    if file_has_location_metadata(destination, tools)? {
+        bail!("GPS redaction incomplete for {}", source.display());
     }
     Ok(())
 }
