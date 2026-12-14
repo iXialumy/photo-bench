@@ -427,9 +427,8 @@ fn convert_one(
     if let Some(parent) = final_output.parent() {
         fs::create_dir_all(parent)?;
     }
-    let workdir = output_root
-        .join(".photo-bench-tmp")
-        .join(&image.sha256[..12]);
+    let workdir =
+        crate::pipeline::private_temp_dir()?.join(format!("conversion-{}", &image.sha256[..12]));
     let _ = fs::remove_dir_all(&workdir);
     fs::create_dir_all(&workdir)?;
     let mode = encoder_input_mode(seed.codec, &image.path);
