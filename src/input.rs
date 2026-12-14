@@ -171,7 +171,19 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
     if extension == "png" && png_is_animated(path) {
         bail!("animated PNG inputs are not supported");
     }
+    if extension == "webp" && webp_is_animated(path) {
+        bail!("animated WebP inputs are not supported");
+    }
+    if extension == "avif" && avif_is_animated(path) {
+        bail!("animated AVIF inputs are not supported");
+    }
     let (image, _, _) = decode_source_image(path)?;
+    if matches!(
+        image.color(),
+        image::ColorType::Rgb32F | image::ColorType::Rgba32F
+    ) {
+        bail!("floating-point image inputs are not supported");
+    }
     let (width, height) = (image.width(), image.height());
     let stats = visual_stats(&image);
     let sha256 = sha256_file(path)?;
@@ -186,6 +198,45 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
         chroma: detect_jpeg_chroma(path),
         has_alpha: image.color().has_alpha(),
     })
+}
+
+fn webp_is_animated(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut index = 12usize;
+    while let Some(kind_end) = index.checked_add(4).filter(|end| *end <= bytes.len()) {
+        if &bytes[index..kind_end] == b"ANIM" {
+            return true;
+        }
+        let Some(length_end) = kind_end.checked_add(4).filter(|end| *end <= bytes.len()) else {
+            return false;
+        };
+        let length = u32::from_le_bytes(bytes[kind_end..length_end].try_into().unwrap()) as usize;
+        let Some(next) = length_end
+            .checked_add(length)
+            .and_then(|position| position.checked_add(length % 2))
+        else {
+            return false;
+        };
+        index = next;
+    }
+    false
+}
+
+fn avif_is_animated(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = [0u8; 256];
+    let Ok(length) = file.read(&mut bytes) else {
+        return false;
+    };
+    bytes[..length].windows(4).any(|window| window == b"avis")
 }
 
 fn png_is_animated(path: &Path) -> bool {
@@ -602,6 +653,27 @@ mod tests {
         assert!(tiff_has_multiple_pages(&path));
         let _ = fs::remove_file(path);
     }
+    #[test]
+    fn detects_animated_webp_and_avif() {
+        let webp = b"RIFF\x10\0\0\0WEBPANIM\x06\0\0\0\0\0\0\0\0\0";
+        let webp_path = std::env::temp_dir().join(format!(
+            "photo-bench-animated-webp-test-{}.webp",
+            std::process::id()
+        ));
+        fs::write(&webp_path, webp).unwrap();
+        assert!(webp_is_animated(&webp_path));
+        let _ = fs::remove_file(webp_path);
+
+        let avif = b"\0\0\0\x20ftypavis\0\0\0\0avifavis";
+        let avif_path = std::env::temp_dir().join(format!(
+            "photo-bench-animated-avif-test-{}.avif",
+            std::process::id()
+        ));
+        fs::write(&avif_path, avif).unwrap();
+        assert!(avif_is_animated(&avif_path));
+        let _ = fs::remove_file(avif_path);
+    }
+
     #[test]
     fn detects_animated_pngs() {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
