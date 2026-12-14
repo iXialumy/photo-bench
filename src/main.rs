@@ -8,6 +8,7 @@ use photo_bench::input::scan_collection;
 use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::QualityProfile;
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -757,6 +758,14 @@ fn guided_workflow(
     let (Some(input), Some(output)) = (input, output) else {
         bail!("usage: photo-bench <input> <output> or photo-bench <command>; see --help");
     };
+    fs::create_dir_all(&output)?;
+    let input_canonical = input.canonicalize()?;
+    let output_canonical = output.canonicalize()?;
+    if input_canonical.starts_with(&output_canonical)
+        || output_canonical.starts_with(&input_canonical)
+    {
+        bail!("input and output directories must not overlap");
+    }
     run_scan(&input)?;
     if codecs.is_empty() {
         codecs = AppConfig::load(paths)?.codecs.allowlist;
