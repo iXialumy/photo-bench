@@ -284,51 +284,48 @@ fn convert_one(
             .size_reduction
             .bytes
             .is_some_and(|required| reduction_bytes < required as i64);
+    let source_extension = image
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or(extension);
+    let output_path = if use_original {
+        final_output.with_extension(source_extension)
+    } else {
+        final_output.clone()
+    };
+    let staged_output = workdir.join(format!(
+        "staged.{}",
+        output_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(extension)
+    ));
     let action;
     let output_size;
     let mut copy_warnings = Vec::new();
     if use_original {
-        copy_file_preserving_times(
-            &image.path,
-            &final_output.with_extension(
-                image
-                    .path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or(extension),
-            ),
-        )?;
+        copy_file_preserving_times(&image.path, &staged_output)?;
         action = "copied-original";
         output_size = image.size_bytes;
         reduction_percent = 0.0;
     } else {
-        fs::copy(&encoded, &final_output)?;
+        fs::copy(&encoded, &staged_output)?;
         copy_warnings = copy_metadata(
             &image.path,
-            &final_output,
+            &staged_output,
             mode == EncoderInputMode::Direct,
             tools,
             options.remove_gps,
         )?;
-        copy_file_times(&image.path, &final_output)?;
+        copy_file_times(&image.path, &staged_output)?;
         action = "converted";
         output_size = encoded_size;
     }
-    let output_path = if use_original {
-        final_output.with_extension(
-            image
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or(extension),
-        )
-    } else {
-        final_output.clone()
-    };
-    let verification = verify_output(image, &output_path, seed.codec, tools)?;
+    let verification = verify_output(image, &staged_output, seed.codec, tools)?;
     let mut metadata_warnings = metadata_warnings(
         &image.path,
-        &output_path,
+        &staged_output,
         mode == EncoderInputMode::Direct,
         seed.codec,
         tools,
@@ -341,6 +338,7 @@ fn convert_one(
             metadata_warnings.join(", ")
         );
     }
+    fs::rename(&staged_output, &output_path)?;
     let _ = fs::remove_dir_all(&workdir);
     Ok(FileConversion {
         source: input_root.join(&image.relative_path),
