@@ -472,6 +472,14 @@ fn verify_output(
 }
 
 fn oriented_dimensions(path: &Path) -> Result<(u32, u32)> {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+    {
+        let (image, _, _) = crate::input::decode_source_image(path)?;
+        return Ok((image.width(), image.height()));
+    }
     let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
     let orientation = decoder.orientation()?;
     let dimensions = decoder.dimensions();

@@ -97,18 +97,74 @@ pub fn scan_collection(root: &Path) -> Result<InputInventory> {
     })
 }
 
-fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
-    let decoder = ImageReader::open(path)
+pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>, bool)> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "avif" {
+        let decoder = which::which("avifdec").ok().or_else(|| {
+            crate::config::AppPaths::discover()
+                .ok()
+                .map(|paths| paths.tool_cache.join("bin").join("avifdec"))
+                .filter(|path| path.is_file())
+        });
+        let Some(decoder) = decoder else {
+            bail!("avifdec is required to decode AVIF input");
+        };
+        static TEMPORARY_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let temporary = std::env::temp_dir().join(format!(
+            "photo-bench-avif-{}-{}-{}.png",
+            std::process::id(),
+            TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sha256_file(path)?
+        ));
+        let output = std::process::Command::new(decoder)
+            .arg("-d")
+            .arg("16")
+            .arg(path)
+            .arg(&temporary)
+            .output()?;
+        if !output.status.success() {
+            bail!(
+                "avifdec failed for {}: {}{}",
+                path.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let mut png_decoder = ImageReader::open(&temporary)?.into_decoder()?;
+        let icc = png_decoder.icc_profile()?;
+        let image = DynamicImage::from_decoder(png_decoder)?;
+        let _ = fs::remove_file(temporary);
+        // avifdec applies orientation while writing PNG.
+        return Ok((image, icc, true));
+    }
+    let mut decoder = ImageReader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
         .into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    let image = DynamicImage::from_decoder(decoder)?;
-    let stats = visual_stats(&image);
+    let orientation = decoder.orientation()?;
+    let icc = decoder.icc_profile()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok((image, icc, false))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path)?;
-    let sha256 = Sha256::digest(&bytes)
+    Ok(Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
+        .collect())
+}
+
+fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
+    let (image, _, _) = decode_source_image(path)?;
+    let (width, height) = (image.width(), image.height());
+    let stats = visual_stats(&image);
+    let sha256 = sha256_file(path)?;
     Ok(InputImage {
         path: path.to_path_buf(),
         relative_path,
@@ -237,13 +293,7 @@ pub fn visual_stats(image: &DynamicImage) -> VisualStats {
 }
 
 pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u32)> {
-    let mut decoder = ImageReader::open(source)
-        .with_context(|| format!("opening {}", source.display()))?
-        .into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let icc = decoder.icc_profile()?;
-    let mut image = DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
+    let (image, icc, _) = decode_source_image(source)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }

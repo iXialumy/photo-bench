@@ -255,8 +255,17 @@ fn apply_source_orientation_to_png(source: &Path, png: &Path) -> Result<()> {
 }
 
 fn copy_source_icc(source: &Path, png: &Path) -> Result<()> {
-    let mut source_decoder = ImageReader::open(source)?.into_decoder()?;
-    let Some(icc) = source_decoder.icc_profile()? else {
+    let icc = if source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+    {
+        crate::input::decode_source_image(source)?.1
+    } else {
+        let mut source_decoder = ImageReader::open(source)?.into_decoder()?;
+        source_decoder.icc_profile()?
+    };
+    let Some(icc) = icc else {
         return Ok(());
     };
     let mut png_decoder = ImageReader::open(png)?.into_decoder()?;
