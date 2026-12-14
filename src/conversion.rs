@@ -853,8 +853,9 @@ fn ensure_output_parent(output_root: &Path, target: &Path) -> Result<()> {
     let root = output_root.canonicalize()?;
     let parent = target
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("output path has no parent"))?
-        .canonicalize()?;
+        .ok_or_else(|| anyhow::anyhow!("output path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
     if !parent.starts_with(&root) {
         bail!(
             "output path escapes the output directory: {}",
