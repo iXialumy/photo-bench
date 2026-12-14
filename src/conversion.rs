@@ -182,6 +182,7 @@ pub fn convert_collection(
         for sidecar in image_sidecars(image, &inventory.sidecars) {
             let target =
                 reassociated_sidecar_path(output_root, image, sidecar, &files[index].output);
+            ensure_output_parent(output_root, &target)?;
             copy_file_preserving_times(&sidecar.path, &target)?;
             if options.remove_gps {
                 remove_gps_metadata(&target, tools)?;
@@ -196,6 +197,7 @@ pub fn convert_collection(
     for file in inventory.unsupported {
         if options.copy_unsupported {
             let target = output_root.join(&file.relative_path);
+            ensure_output_parent(output_root, &target)?;
             copy_file_preserving_times(&file.path, &target)?;
             copied_unsupported.push(target.clone());
             expected_outputs.push(target);
@@ -367,6 +369,7 @@ fn convert_one(
             metadata_warnings.join(", ")
         );
     }
+    ensure_output_parent(output_root, &output_path)?;
     fs::rename(&staged_output, &output_path)?;
     let _ = fs::remove_dir_all(&workdir);
     Ok(FileConversion {
@@ -761,6 +764,21 @@ fn reassociated_sidecar_path(
         format!("{stem}.{extension}.xmp")
     });
     output_root.join(output_relative)
+}
+
+fn ensure_output_parent(output_root: &Path, target: &Path) -> Result<()> {
+    let root = output_root.canonicalize()?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("output path has no parent"))?
+        .canonicalize()?;
+    if !parent.starts_with(&root) {
+        bail!(
+            "output path escapes the output directory: {}",
+            target.display()
+        );
+    }
+    Ok(())
 }
 
 fn copy_file_preserving_times(source: &Path, destination: &Path) -> Result<()> {
