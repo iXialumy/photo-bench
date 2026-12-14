@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader};
 use moxcms::{
-    Chromaticity, ColorPrimaries, ColorProfile, Layout, TransformOptions, XyY, curve_from_gamma,
+    Chromaticity, CicpColorPrimaries, CicpProfile, ColorPrimaries, ColorProfile, Layout,
+    MatrixCoefficients, TransferCharacteristics, TransformOptions, XyY, curve_from_gamma,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -120,6 +121,7 @@ pub fn scan_collection_excluding(
 struct PngColorMetadata {
     gamma_scaled: Option<u32>,
     chromaticities: Option<png::SourceChromaticities>,
+    cicp: Option<png::CodingIndependentCodePoints>,
     srgb: bool,
     has_icc: bool,
 }
@@ -128,6 +130,11 @@ impl PngColorMetadata {
     fn requires_normalization(self) -> bool {
         if self.has_icc || self.srgb {
             return false;
+        }
+        if let Some(cicp) = self.cicp {
+            return !(cicp.color_primaries == 1
+                && cicp.transfer_function == 13
+                && cicp.matrix_coefficients == 0);
         }
         let has_gamma = self.gamma_scaled.is_some();
         let nonstandard_chromaticities = self.chromaticities.is_some_and(|chromaticities| {
@@ -163,6 +170,7 @@ fn png_color_metadata(path: &Path) -> Result<Option<PngColorMetadata>> {
     Ok(Some(PngColorMetadata {
         gamma_scaled: info.gamma().map(png::ScaledFloat::into_scaled),
         chromaticities: info.chromaticities(),
+        cicp: info.coding_independent_code_points,
         srgb: info.srgb.is_some(),
         has_icc: info.icc_profile.is_some(),
     }))
@@ -199,6 +207,35 @@ fn validate_chromaticity(
 }
 
 fn png_source_profile(metadata: PngColorMetadata) -> Result<ColorProfile> {
+    if let Some(cicp) = metadata.cicp {
+        if cicp.matrix_coefficients != 0 {
+            bail!(
+                "unsupported PNG cICP matrix coefficients {}",
+                cicp.matrix_coefficients
+            );
+        }
+        let color_primaries = CicpColorPrimaries::try_from(cicp.color_primaries)
+            .map_err(|error| anyhow::anyhow!("unsupported PNG cICP primaries: {error}"))?;
+        let transfer_characteristics = TransferCharacteristics::try_from(cicp.transfer_function)
+            .map_err(|error| anyhow::anyhow!("unsupported PNG cICP transfer: {error}"))?;
+        let matrix_coefficients = MatrixCoefficients::try_from(cicp.matrix_coefficients)
+            .map_err(|error| anyhow::anyhow!("unsupported PNG cICP matrix: {error}"))?;
+        let profile = ColorProfile::new_from_cicp(CicpProfile {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            full_range: cicp.is_video_full_range_image,
+        });
+        if profile.cicp.is_none() || profile.red_trc.is_none() {
+            bail!(
+                "unsupported PNG cICP color space {}/{}/{}",
+                cicp.color_primaries,
+                cicp.transfer_function,
+                cicp.matrix_coefficients
+            );
+        }
+        return Ok(profile);
+    }
     let mut profile = ColorProfile::new_srgb();
     if let Some(chromaticities) = metadata.chromaticities {
         validate_chromaticity("white point", chromaticities.white, true)?;
@@ -304,8 +341,14 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
             );
         }
         let mut png_decoder = ImageReader::open(&temporary)?.into_decoder()?;
-        let icc = png_decoder.icc_profile()?;
-        let image = DynamicImage::from_decoder(png_decoder)?;
+        let mut icc = png_decoder.icc_profile()?;
+        let mut image = DynamicImage::from_decoder(png_decoder)?;
+        if let Some(metadata) = png_color_metadata(&temporary)?
+            && metadata.requires_normalization()
+        {
+            image = normalize_png_color(&image, metadata)?;
+            icc = Some(srgb_icc_profile()?);
+        }
         let _ = fs::remove_file(temporary);
         // avifdec applies orientation while writing PNG.
         return Ok((image, icc, true));
@@ -882,6 +925,53 @@ mod tests {
             image.to_rgb8().as_raw()[..3],
             control.to_rgb8().as_raw()[..3]
         );
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn write_cicp_png(path: &Path, color_primaries: u8, transfer: u8, pixel: [u8; 3]) {
+        write_gamma_png(path, 100_000, pixel);
+        let png = fs::read(path).unwrap();
+        let mut data = Vec::new();
+        data.extend_from_slice(b"cICP");
+        data.extend_from_slice(&[color_primaries, transfer, 0, 1]);
+        let crc = png_crc32(&data);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&4u32.to_be_bytes());
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let after_ihdr = 8 + 25;
+        let mut updated = Vec::new();
+        updated.extend_from_slice(&png[..after_ihdr]);
+        updated.extend_from_slice(&chunk);
+        updated.extend_from_slice(&png[after_ihdr..]);
+        fs::write(path, updated).unwrap();
+    }
+
+    #[test]
+    fn png_cicp_color_space_affects_color_normalization() {
+        let directory = tempfile::tempdir().unwrap();
+        let bt2020 = directory.path().join("bt2020.png");
+        let srgb = directory.path().join("srgb.png");
+        write_cicp_png(&bt2020, 9, 8, [200, 100, 50]);
+        write_cicp_png(&srgb, 1, 13, [200, 100, 50]);
+        let (bt2020, bt2020_icc, _) = decode_source_image(&bt2020).unwrap();
+        let (srgb, _, _) = decode_source_image(&srgb).unwrap();
+        assert_ne!(bt2020.to_rgb8().as_raw()[..3], srgb.to_rgb8().as_raw()[..3]);
+        assert!(bt2020_icc.is_some());
     }
 
     #[test]
