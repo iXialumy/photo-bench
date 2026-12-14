@@ -45,6 +45,8 @@ struct ConversionState {
 struct TrackedArtifact {
     path: PathBuf,
     sha256: String,
+    #[serde(default)]
+    previous_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +263,7 @@ pub fn convert_collection(
                     state.previous_artifacts.push(TrackedArtifact {
                         path: previous_entry.output.clone(),
                         sha256: previous_entry.output_sha256.clone(),
+                        previous_sha256: None,
                     });
                 }
                 state.entries.insert(
@@ -318,6 +321,7 @@ pub fn convert_collection(
                 TrackedArtifact {
                     path: target.clone(),
                     sha256: sha256_file(&staging)?,
+                    previous_sha256: None,
                 },
             );
             write_conversion_state(&state_path, &state)?;
@@ -357,6 +361,7 @@ pub fn convert_collection(
                 TrackedArtifact {
                     path: target.clone(),
                     sha256: sha256_file(&staging)?,
+                    previous_sha256: None,
                 },
             );
             write_conversion_state(&state_path, &state)?;
@@ -408,11 +413,16 @@ pub fn convert_collection(
     })
 }
 
-fn upsert_tracked_artifact(artifacts: &mut Vec<TrackedArtifact>, artifact: TrackedArtifact) {
+fn upsert_tracked_artifact(artifacts: &mut Vec<TrackedArtifact>, mut artifact: TrackedArtifact) {
     if let Some(existing) = artifacts
         .iter_mut()
         .find(|existing| same_file_path(&existing.path, &artifact.path))
     {
+        artifact.previous_sha256 = if existing.sha256 == artifact.sha256 {
+            existing.previous_sha256.clone()
+        } else {
+            Some(existing.sha256.clone())
+        };
         *existing = artifact;
     } else {
         artifacts.push(artifact);
@@ -426,6 +436,7 @@ fn state_artifacts(state: &ConversionState) -> Vec<TrackedArtifact> {
         .map(|entry| TrackedArtifact {
             path: entry.output.clone(),
             sha256: entry.output_sha256.clone(),
+            previous_sha256: None,
         })
         .chain(state.copied_sidecars.iter().cloned())
         .chain(state.copied_unsupported.iter().cloned())
@@ -452,7 +463,8 @@ fn validate_tracked_artifact_unmodified(artifact: &TrackedArtifact) -> Result<()
     if !artifact.path.is_file() {
         return Ok(());
     }
-    if sha256_file(&artifact.path)? != artifact.sha256 {
+    let hash = sha256_file(&artifact.path)?;
+    if hash != artifact.sha256 && artifact.previous_sha256.as_deref() != Some(hash.as_str()) {
         bail!(
             "refusing to overwrite modified conversion artifact {}",
             artifact.path.display()
@@ -1553,6 +1565,25 @@ fn html_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_copy_replacement_accepts_previous_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("copy.bin");
+        fs::write(&path, b"old").unwrap();
+        let old_hash = sha256_file(&path).unwrap();
+        fs::write(&path, b"new").unwrap();
+        let new_hash = sha256_file(&path).unwrap();
+        fs::write(&path, b"old").unwrap();
+        let artifact = TrackedArtifact {
+            path: path.clone(),
+            sha256: new_hash,
+            previous_sha256: Some(old_hash),
+        };
+        assert!(validate_tracked_artifact_unmodified(&artifact).is_ok());
+        fs::write(&path, b"edited").unwrap();
+        assert!(validate_tracked_artifact_unmodified(&artifact).is_err());
+    }
 
     #[test]
     fn detects_stem_collisions() {
