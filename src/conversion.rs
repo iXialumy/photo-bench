@@ -306,8 +306,12 @@ fn convert_one(
     let mut copy_warnings = Vec::new();
     if use_original {
         copy_file_preserving_times(&image.path, &staged_output)?;
+        if options.remove_gps {
+            copy_warnings = copy_metadata(&image.path, &staged_output, true, tools, true)?;
+            copy_file_times(&image.path, &staged_output)?;
+        }
         action = "copied-original";
-        output_size = image.size_bytes;
+        output_size = fs::metadata(&staged_output)?.len();
         reduction_percent = 0.0;
     } else {
         fs::copy(&encoded, &staged_output)?;
