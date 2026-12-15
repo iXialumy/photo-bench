@@ -146,6 +146,11 @@ impl ProfilePickerState {
                 KeyCode::Enter => {
                     let name = buffer.trim().to_string();
                     match validate_profile_name(&name) {
+                        Ok(()) if self.profiles.iter().any(|existing| existing == &name) => {
+                            self.error = Some(format!(
+                                "profile `{name}` already exists; select it and press `e` to edit"
+                            ));
+                        }
                         Ok(()) => return Some(ProfilePickOutcome::Create(name)),
                         Err(err) => self.error = Some(err.to_string()),
                     }
@@ -1833,6 +1838,18 @@ mod tests {
         type_text(&mut state, "4096");
         state.handle_key(key(KeyCode::Enter));
         assert_eq!(state.profile.size_reduction.bytes, Some(4096));
+    }
+
+    #[test]
+    fn picker_rejects_creating_existing_profile_name() {
+        let mut picker =
+            ProfilePickerState::new(&["default".into(), "archive".into()], "default", true);
+        assert!(picker.handle_key(key(KeyCode::Char('n'))).is_none());
+        for ch in "archive".chars() {
+            assert!(picker.handle_key(key(KeyCode::Char(ch))).is_none());
+        }
+        assert!(picker.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(picker.error.as_deref().unwrap_or("").contains("already exists"));
     }
 
     #[test]
