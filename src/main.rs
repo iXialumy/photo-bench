@@ -346,7 +346,9 @@ fn load_or_init_profile(paths: &AppPaths, name: &str) -> Result<QualityProfile> 
     validate_profile_name(name)?;
     let path = paths.profiles_dir.join(format!("{name}.kdl"));
     if path.is_file() {
-        QualityProfile::load(&path)
+        let mut profile = QualityProfile::load(&path)?;
+        profile.name = name.to_string();
+        Ok(profile)
     } else {
         Ok(QualityProfile::default_named(name))
     }
