@@ -1,5 +1,5 @@
 use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
-use std::io::IsTerminal;
+use std::io::Write;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -27,15 +27,14 @@ enum Mode {
 
 impl Progress {
     pub fn new(level: ProgressLevel, quiet: bool) -> Self {
+        let multi = MultiProgress::new();
+        // indicatif hides bars for non-terminals and TERM=dumb; fall back to lines there.
         let mode = if quiet {
             Mode::Off
-        } else if std::io::stderr().is_terminal() {
-            Mode::Bars {
-                level,
-                multi: MultiProgress::new(),
-            }
-        } else {
+        } else if multi.is_hidden() {
             Mode::Lines
+        } else {
+            Mode::Bars { level, multi }
         };
         Self { mode }
     }
@@ -62,7 +61,9 @@ impl Progress {
     pub fn log(&self, line: impl AsRef<str>) {
         match &self.mode {
             Mode::Off => {}
-            Mode::Lines => eprintln!("{}", line.as_ref()),
+            Mode::Lines => {
+                let _ = writeln!(std::io::stderr(), "{}", line.as_ref());
+            }
             Mode::Bars { multi, .. } => {
                 let _ = multi.println(line);
             }
