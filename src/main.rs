@@ -354,13 +354,46 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
 }
 
 fn load_or_init_profile(paths: &AppPaths, name: &str) -> Result<QualityProfile> {
-    validate_profile_name(name)?;
-    let path = paths.profiles_dir.join(format!("{name}.kdl"));
-    if path.is_file() {
+    let existing_path = if !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && paths.profiles_dir.join(format!("{name}.kdl")).is_file()
+    {
+        Some(paths.profiles_dir.join(format!("{name}.kdl")))
+    } else if Path::new(name).is_file() {
+        Some(PathBuf::from(name))
+    } else {
+        None
+    };
+
+    if let Some(path) = existing_path {
         let mut profile = QualityProfile::load(&path)?;
-        profile.name = name.to_string();
+        if validate_profile_name(name).is_ok() {
+            profile.name = name.to_string();
+        } else if validate_profile_name(&profile.name).is_err() {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom");
+            let sanitized: String = stem
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                        ch
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let trimmed = sanitized.trim_start_matches('.').replace("..", "-");
+            profile.name = if validate_profile_name(&trimmed).is_ok() {
+                trimmed
+            } else {
+                "custom".to_string()
+            };
+        }
         Ok(profile)
     } else {
+        validate_profile_name(name)?;
         Ok(QualityProfile::default_named(name))
     }
 }
@@ -1010,6 +1043,7 @@ fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<
         pick_profile(&profiles, default_name, true),
         "profile selection cancelled",
     )?;
+    let is_create = matches!(pick, ProfilePickOutcome::Create(_));
     match pick {
         ProfilePickOutcome::Use(name) => Ok(resolve_picked_profile(paths, &name)),
         ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
@@ -1018,12 +1052,18 @@ fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<
                 edit_profile(initial, &paths.profiles_dir),
                 "profile editor cancelled",
             )?;
+            if let Some(saved_path) = outcome.saved_path {
+                return Ok(saved_path.to_string_lossy().into_owned());
+            }
+            if !is_create {
+                return Ok(resolve_picked_profile(paths, &name));
+            }
             let final_name = outcome.profile.name;
             let file_exists = paths
                 .profiles_dir
                 .join(format!("{final_name}.kdl"))
                 .is_file();
-            if outcome.saved_path.is_none() && !file_exists && final_name != "default" {
+            if !file_exists && final_name != "default" {
                 bail!("new quality profile `{final_name}` was not saved");
             }
             Ok(resolve_picked_profile(paths, &final_name))
