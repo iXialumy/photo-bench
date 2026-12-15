@@ -335,6 +335,17 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
             }
         }
         ProfileAction::Delete { name } => {
+            validate_profile_name(&name)?;
+            let config = AppConfig::load(paths)?;
+            let target_path = paths.profiles_dir.join(format!("{name}.kdl"));
+            if (config.general.default_profile == name && name != "default")
+                || Path::new(&config.general.default_profile) == target_path
+            {
+                bail!(
+                    "cannot delete `{name}` because it is configured as `default_profile` in {}",
+                    paths.config_file.display()
+                );
+            }
             let deleted = QualityProfile::delete_profile(&paths.profiles_dir, &name)?;
             println!("deleted profile: {}", deleted.display());
         }
