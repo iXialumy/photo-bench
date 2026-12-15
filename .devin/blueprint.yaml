@@ -1,0 +1,12 @@
+# https://docs.devin.ai/onboard-devin/environment-yaml
+# Commands run from the repo root.
+initialize: |
+  sudo apt-get update
+  sudo apt-get install -y cmake
+maintenance: |
+  cargo fetch
+knowledge:
+  - name: test
+    contents: cargo test
+  - name: build
+    contents: cargo build
