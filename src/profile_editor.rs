@@ -120,6 +120,9 @@ impl ProfilePickerState {
         if !items.iter().any(|name| name == "default") {
             items.insert(0, "default".to_string());
         }
+        if !default_name.is_empty() && !items.iter().any(|name| name == default_name) {
+            items.insert(0, default_name.to_string());
+        }
         let selected = items
             .iter()
             .position(|name| name == default_name)
@@ -1828,6 +1831,17 @@ mod tests {
         assert_eq!(
             picker.handle_key(key(KeyCode::Enter)),
             Some(ProfilePickOutcome::Create("web".to_string()))
+        );
+    }
+
+    #[test]
+    fn picker_preserves_configured_profile_path_as_default() {
+        let profiles = vec!["archive".to_string(), "default".to_string()];
+        let custom_path = "/tmp/my-custom-profile.kdl";
+        let mut picker = ProfilePickerState::new(&profiles, custom_path, true);
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            Some(ProfilePickOutcome::Use(custom_path.to_string()))
         );
     }
 }
