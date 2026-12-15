@@ -985,48 +985,36 @@ fn guided_workflow(
 }
 
 fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(default_name.to_string());
+    }
     let mut profiles = QualityProfile::list_profile_names(&paths.profiles_dir)?;
     if !profiles.iter().any(|name| name == "default") {
         profiles.insert(0, "default".to_string());
     }
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let pick = map_tui_result(
-            pick_profile(&profiles, default_name, true),
-            "profile selection cancelled",
-        )?;
-        match pick {
-            ProfilePickOutcome::Use(name) => return Ok(name),
-            ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
-                let initial = load_or_init_profile(paths, &name)?;
-                let outcome = map_tui_result(
-                    edit_profile(initial, &paths.profiles_dir),
-                    "profile editor cancelled",
-                )?;
-                let final_name = outcome.profile.name;
-                let file_exists = paths
-                    .profiles_dir
-                    .join(format!("{final_name}.kdl"))
-                    .is_file();
-                if outcome.saved_path.is_none() && !file_exists && final_name != "default" {
-                    bail!("new quality profile `{final_name}` was not saved");
-                }
-                return Ok(final_name);
+    let pick = map_tui_result(
+        pick_profile(&profiles, default_name, true),
+        "profile selection cancelled",
+    )?;
+    match pick {
+        ProfilePickOutcome::Use(name) => Ok(name),
+        ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
+            let initial = load_or_init_profile(paths, &name)?;
+            let outcome = map_tui_result(
+                edit_profile(initial, &paths.profiles_dir),
+                "profile editor cancelled",
+            )?;
+            let final_name = outcome.profile.name;
+            let file_exists = paths
+                .profiles_dir
+                .join(format!("{final_name}.kdl"))
+                .is_file();
+            if outcome.saved_path.is_none() && !file_exists && final_name != "default" {
+                bail!("new quality profile `{final_name}` was not saved");
             }
-            ProfilePickOutcome::Cancel => bail!("profile selection cancelled"),
+            Ok(final_name)
         }
-    }
-    print!(
-        "quality profile [{default_name}] ({}): ",
-        profiles.join(", ")
-    );
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    let answer = answer.trim();
-    if answer.is_empty() {
-        Ok(default_name.to_string())
-    } else {
-        Ok(answer.to_string())
+        ProfilePickOutcome::Cancel => bail!("profile selection cancelled"),
     }
 }
 
