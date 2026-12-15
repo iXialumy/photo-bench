@@ -7,6 +7,7 @@ use photo_bench::db::BenchmarkDatabase;
 use photo_bench::input::{scan_collection, scan_collection_excluding};
 use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::QualityProfile;
+use photo_bench::progress::{Progress, ProgressLevel};
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -41,6 +42,12 @@ struct Cli {
     /// Remove GPS metadata from converted outputs
     #[arg(long)]
     remove_gps: bool,
+    /// Progress detail level
+    #[arg(long, global = true, value_enum, default_value_t)]
+    progress: ProgressLevel,
+    /// Hide all progress output
+    #[arg(long, global = true)]
+    quiet: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -143,8 +150,9 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = AppPaths::discover()?;
+    let progress = &Progress::new(cli.progress, cli.quiet);
     match cli.command {
-        Some(Commands::Tools { action }) => run_tools(&paths, action),
+        Some(Commands::Tools { action }) => run_tools(&paths, action, progress),
         Some(Commands::Config { action }) => run_config(&paths, action),
         Some(Commands::Scan { input }) => run_scan(&input),
         Some(Commands::Benchmark {
@@ -153,7 +161,14 @@ fn run() -> Result<()> {
             profile,
             codecs,
         }) => {
-            let outcome = execute_benchmark(&paths, &input, &workdir, profile.as_deref(), codecs)?;
+            let outcome = execute_benchmark(
+                &paths,
+                &input,
+                &workdir,
+                profile.as_deref(),
+                codecs,
+                progress,
+            )?;
             print_benchmark_outcome(&outcome);
             Ok(())
         }
@@ -180,6 +195,7 @@ fn run() -> Result<()> {
             allow_tool_version_drift,
             strict_metadata,
             remove_gps,
+            progress,
         ),
         Some(Commands::Profile { action }) => run_profile(&paths, action),
         None => guided_workflow(
@@ -192,11 +208,12 @@ fn run() -> Result<()> {
             cli.copy_unsupported,
             cli.strict_metadata,
             cli.remove_gps,
+            progress,
         ),
     }
 }
 
-fn run_tools(paths: &AppPaths, action: ToolsAction) -> Result<()> {
+fn run_tools(paths: &AppPaths, action: ToolsAction, progress: &Progress) -> Result<()> {
     match action {
         ToolsAction::Status => {
             for tool in detect_tools(paths) {
@@ -233,7 +250,7 @@ fn run_tools(paths: &AppPaths, action: ToolsAction) -> Result<()> {
                     bail!("installation cancelled");
                 }
             }
-            let installed = install_missing(paths, &statuses)?;
+            let installed = install_missing(paths, &statuses, progress)?;
             println!("installed: {}", installed.join(", "));
         }
     }
@@ -327,6 +344,7 @@ fn execute_benchmark(
     workdir: &Path,
     profile_name: Option<&str>,
     codecs: Vec<String>,
+    progress: &Progress,
 ) -> Result<BenchmarkOutcome> {
     let mut config = AppConfig::load(paths)?;
     if !codecs.is_empty() {
@@ -408,6 +426,7 @@ fn execute_benchmark(
         &tools,
         &cached,
         Some(&sink),
+        progress,
     )?;
     let persistence_errors = persistence_errors
         .into_inner()
@@ -710,6 +729,7 @@ fn convert_with_winner(
     strict_metadata: bool,
     remove_gps: bool,
     excluded_roots: &[PathBuf],
+    progress: &Progress,
 ) -> Result<()> {
     let config = AppConfig::load(paths)?;
     let profile_name = profile_name.unwrap_or(&config.general.default_profile);
@@ -735,6 +755,7 @@ fn convert_with_winner(
         },
         &encoder_version,
         excluded_roots,
+        progress,
     )?;
     let report_dir = output.join("photo-bench-report");
     write_report_files(&report, &report_dir)?;
@@ -775,6 +796,7 @@ fn run_convert_command(
     allow_tool_version_drift: bool,
     strict_metadata: bool,
     remove_gps: bool,
+    progress: &Progress,
 ) -> Result<()> {
     let excluded_roots: Vec<PathBuf> = benchmark
         .as_ref()
@@ -800,6 +822,7 @@ fn run_convert_command(
         strict_metadata,
         remove_gps,
         &excluded_roots,
+        progress,
     )
 }
 
@@ -814,6 +837,7 @@ fn guided_workflow(
     copy_unsupported: bool,
     strict_metadata: bool,
     remove_gps: bool,
+    progress: &Progress,
 ) -> Result<()> {
     let (Some(input), Some(output)) = (input, output) else {
         bail!("usage: photo-bench <input> <output> or photo-bench <command>; see --help");
@@ -845,7 +869,7 @@ fn guided_workflow(
     }
     let workdir = benchmark_workdir_for_output(&output);
     println!("benchmark workdir: {}", workdir.display());
-    let outcome = execute_benchmark(paths, &input, &workdir, profile, codecs)?;
+    let outcome = execute_benchmark(paths, &input, &workdir, profile, codecs, progress)?;
     print_benchmark_outcome(&outcome);
     let Some(automatic_winner) = outcome.winner.clone() else {
         bail!("no codec configuration passed validation");
@@ -871,6 +895,7 @@ fn guided_workflow(
         strict_metadata,
         remove_gps,
         &workdir.canonicalize().ok().into_iter().collect::<Vec<_>>(),
+        progress,
     )
 }
 

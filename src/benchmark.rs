@@ -7,6 +7,7 @@ use crate::pipeline::{
     source_has_orientation_transform,
 };
 use crate::profile::{MetricStat, QualityProfile, RequirementStrength};
+use crate::progress::{Progress, format_duration};
 use anyhow::{Context, Result, bail};
 use indicatif::ProgressBar;
 use rayon::prelude::*;
@@ -16,6 +17,14 @@ use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const TOTAL_TEMPLATE: &str =
+    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} encodes  {rate}  eta {eta}  {elapsed}";
+const FIDELITY_TEMPLATE: &str = "  {prefix:<26} [{bar:30}] {pos}/{len}  {rate}";
+const REFERENCES_TEMPLATE: &str =
+    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} images  eta {eta}  {elapsed}";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariantMeasurement {
@@ -83,6 +92,7 @@ pub fn run_benchmark(
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
+    progress: &Progress,
 ) -> Result<BenchmarkOutcome> {
     fs::create_dir_all(workdir)?;
     let input_root = input_root.canonicalize()?;
@@ -120,19 +130,27 @@ pub fn run_benchmark(
     if screening.is_empty() {
         bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
     }
-    let references = prepare_references(&screening, &validation, workdir)?;
+    let references = prepare_references(&screening, &validation, workdir, progress)?;
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
     let seeds = input_eligible_seeds(seeds, &inventory, profile);
 
+    let total = progress.bar(0, TOTAL_TEMPLATE);
+    let passes = PassProgress {
+        progress,
+        total: &total,
+    };
+    let screening_started = Instant::now();
     let mut measurements = evaluate_seeds(
         &seeds,
         &screening,
         Stage::Screening,
+        "screening",
         &references,
         tools,
         cached,
         sink,
+        &passes,
     )?;
     let mut screening_evaluations =
         evaluate_configurations(&measurements, Stage::Screening, profile);
@@ -144,15 +162,24 @@ pub fn run_benchmark(
             &refinement_seeds,
             &screening,
             Stage::Screening,
+            "screening · refine 1",
             &references,
             tools,
             cached,
             sink,
+            &passes,
         )?;
         measurements.extend(refined);
         screening_evaluations = evaluate_configurations(&measurements, Stage::Screening, profile);
     }
+    progress.log(format!(
+        "✓ screening  {} encodes  {}",
+        measurements.len(),
+        format_duration(screening_started.elapsed())
+    ));
 
+    let validation_started = Instant::now();
+    let reused_screening = if exhaustive { measurements.len() } else { 0 };
     let mut validation_measurements = if exhaustive {
         measurements
             .iter()
@@ -178,10 +205,12 @@ pub fn run_benchmark(
             &validation_candidates,
             &validation,
             Stage::Validation,
+            "validation",
             &references,
             tools,
             cached,
             sink,
+            &passes,
         )?
     };
     let mut validation_evaluations =
@@ -191,6 +220,7 @@ pub fn run_benchmark(
         .benchmark
         .refinement_budget
         .saturating_sub(refinement_seeds.len());
+    let mut validation_pass = 0;
     loop {
         let validation_refinements =
             choose_validation_refinements(&validation_evaluations, remaining_refinements);
@@ -198,14 +228,17 @@ pub fn run_benchmark(
             break;
         }
         remaining_refinements = remaining_refinements.saturating_sub(validation_refinements.len());
+        validation_pass += 1;
         let refined = evaluate_seeds(
             &validation_refinements,
             &validation,
             Stage::Validation,
+            &format!("validation · refine {validation_pass}"),
             &references,
             tools,
             cached,
             sink,
+            &passes,
         )?;
         validation_measurements.extend(refined);
         validation_evaluations =
@@ -214,6 +247,17 @@ pub fn run_benchmark(
             break;
         }
     }
+    total.finish_and_clear();
+    progress.log(format!(
+        "✓ validation  {} encodes{}  {}",
+        validation_measurements.len(),
+        if exhaustive {
+            format!(" ({reused_screening} reused from screening)")
+        } else {
+            String::new()
+        },
+        format_duration(validation_started.elapsed())
+    ));
     measurements.extend(validation_measurements);
 
     let winner = choose_winner(&validation_evaluations, config.selection.near_tie_percent);
@@ -230,7 +274,16 @@ fn prepare_references(
     screening: &[InputImage],
     validation: &[InputImage],
     workdir: &Path,
+    progress: &Progress,
 ) -> Result<HashMap<String, PathBuf>> {
+    let started = Instant::now();
+    let unique: std::collections::HashSet<_> = screening
+        .iter()
+        .chain(validation.iter())
+        .map(|image| &image.sha256)
+        .collect();
+    let bar = progress.bar(unique.len() as u64, REFERENCES_TEMPLATE);
+    bar.set_message("references");
     let mut references = HashMap::new();
     for image in screening.iter().chain(validation.iter()) {
         if references.contains_key(&image.sha256) {
@@ -243,7 +296,14 @@ fn prepare_references(
             format!("creating canonical reference for {}", image.path.display())
         })?;
         references.insert(image.sha256.clone(), output);
+        bar.inc(1);
     }
+    bar.finish_and_clear();
+    progress.log(format!(
+        "✓ references  {} images  {}",
+        references.len(),
+        format_duration(started.elapsed())
+    ));
     Ok(references)
 }
 
@@ -259,21 +319,70 @@ fn filter_codecs(seeds: &mut Vec<EncoderSeed>, allowlist: &[String]) -> Result<(
     Ok(())
 }
 
+struct PassProgress<'a> {
+    progress: &'a Progress,
+    total: &'a ProgressBar,
+}
+
+#[derive(Default)]
+struct CodecPass {
+    encodes: u64,
+    cached: u64,
+    remaining: u64,
+    failed: u64,
+    started: Option<Instant>,
+    /// Encode count and cached count per fidelity class.
+    fidelity: BTreeMap<FidelityClass, (u64, u64)>,
+    bars: BTreeMap<FidelityClass, ProgressBar>,
+}
+
+impl CodecPass {
+    fn summary(&self, codec: CodecKind, pass: &str) -> String {
+        let cached = if self.cached > 0 {
+            format!(" ({} cached)", self.cached)
+        } else {
+            String::new()
+        };
+        let failed = if self.failed > 0 {
+            format!("  {} failed", self.failed)
+        } else {
+            String::new()
+        };
+        let elapsed = self
+            .started
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        format!(
+            "✓ {:<8} {pass}  {} encodes{cached}{failed}  {}",
+            codec.to_string(),
+            self.encodes,
+            format_duration(elapsed)
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_seeds(
     seeds: &[EncoderSeed],
     images: &[InputImage],
     stage: Stage,
+    pass: &str,
     references: &HashMap<String, PathBuf>,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
+    passes: &PassProgress<'_>,
 ) -> Result<Vec<VariantMeasurement>> {
     let mut reused = Vec::new();
     let mut tasks = Vec::new();
+    let mut codecs: BTreeMap<CodecKind, CodecPass> = BTreeMap::new();
     for seed in seeds {
         for image in images {
             let settings_json = serde_json::to_string(&seed.settings.values).unwrap_or_default();
+            let codec = codecs.entry(seed.codec).or_default();
+            let fidelity = codec.fidelity.entry(seed.fidelity).or_default();
+            codec.encodes += 1;
+            fidelity.0 += 1;
             if let Some(found) = cached.iter().find(|measurement| {
                 measurement.stage == stage
                     && measurement.codec == seed.codec
@@ -284,29 +393,70 @@ fn evaluate_seeds(
                         == settings_json
                     && measurement.error.is_none()
             }) {
+                codec.cached += 1;
+                fidelity.1 += 1;
                 reused.push(found.clone());
             } else {
+                codec.remaining += 1;
                 tasks.push((seed.clone(), image.clone()));
             }
         }
     }
-    let progress = ProgressBar::new(tasks.len() as u64);
-    progress.set_message(match stage {
-        Stage::Screening => "screening encodes",
-        Stage::Validation => "validation encodes",
-    });
+    let PassProgress { progress, total } = *passes;
+    total.set_message(pass.to_string());
+    total.inc_length((tasks.len() + reused.len()) as u64);
+    if !reused.is_empty() {
+        total.inc(reused.len() as u64);
+        total.reset_eta();
+    }
+    for (codec, state) in &codecs {
+        if state.remaining == 0 {
+            progress.log(state.summary(*codec, pass));
+        }
+    }
+    let codecs = Mutex::new(codecs);
     let mut measured: Vec<_> = tasks
         .par_iter()
         .map(|(seed, image)| {
+            {
+                let mut codecs = codecs.lock().expect("codec progress mutex poisoned");
+                let codec = codecs
+                    .get_mut(&seed.codec)
+                    .expect("codec has progress state");
+                if codec.started.is_none() {
+                    codec.started = Some(Instant::now());
+                    for (fidelity, (encodes, cached)) in &codec.fidelity {
+                        let bar = progress.detail_bar(*encodes, FIDELITY_TEMPLATE, total);
+                        bar.set_prefix(format!("{} {fidelity}", seed.codec));
+                        bar.set_position(*cached);
+                        bar.reset_eta();
+                        codec.bars.insert(*fidelity, bar);
+                    }
+                }
+            }
             let result = evaluate_one(seed, image, stage, references, tools);
             if let Some(sink) = sink {
                 sink(&result);
             }
-            progress.inc(1);
+            total.inc(1);
+            let mut codecs = codecs.lock().expect("codec progress mutex poisoned");
+            let codec = codecs
+                .get_mut(&seed.codec)
+                .expect("codec has progress state");
+            codec.bars[&seed.fidelity].inc(1);
+            codec.remaining -= 1;
+            if result.error.is_some() {
+                codec.failed += 1;
+            }
+            if codec.remaining == 0 {
+                for bar in codec.bars.values() {
+                    bar.finish_and_clear();
+                }
+                progress.log(codec.summary(seed.codec, pass));
+            }
             result
         })
         .collect();
-    progress.finish_and_clear();
     measured.extend(reused);
     Ok(measured)
 }

@@ -1,4 +1,11 @@
 use crate::benchmark::AggregateEvaluation;
+use crate::progress::{Progress, format_duration};
+use std::time::Instant;
+
+const CONVERSION_TEMPLATE: &str =
+    "{spinner} converting [{bar:30}] {pos}/{len} photos  {photo_rate}  eta {eta}  {elapsed}";
+const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:30}] {pos}/{len} photos  {photo_rate}  eta {eta}  {elapsed}\n  {wide_msg}";
+const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
 use crate::input::{InputImage, UnsupportedFile, scan_collection_excluding};
 use crate::pipeline::{
@@ -100,6 +107,7 @@ pub fn convert_collection(
     options: ConversionOptions,
     encoder_version: &str,
     excluded_roots: &[PathBuf],
+    progress: &Progress,
 ) -> Result<ConversionReport> {
     if input_root == output_root {
         bail!("input and output directories must be different");
@@ -236,7 +244,25 @@ pub fn convert_collection(
                 .unwrap_or_default(),
         }
     };
+    let photo_count = inventory.images.len() as u64;
+    let photos = progress.bar(
+        photo_count,
+        if progress.is_detailed() {
+            DETAILED_CONVERSION_TEMPLATE
+        } else {
+            CONVERSION_TEMPLATE
+        },
+    );
+    let conversion_started = Instant::now();
+    let (mut resumed, mut converted_count, mut fallback_count, mut reported_decile) = (0, 0, 0, 0);
     for image in &inventory.images {
+        if progress.is_detailed() {
+            photos.set_message(format!(
+                "converted {converted_count} · fallback {fallback_count} · {}",
+                image.relative_path.display()
+            ));
+        }
+        let mut is_resumed = false;
         let key = image.relative_path.to_string_lossy().to_string();
         if let Some(entry) = state.entries.get(&key)
             && entry.source_sha256 == image.sha256
@@ -256,6 +282,7 @@ pub fn convert_collection(
             && entry.output.is_file()
             && sha256_file(&entry.output).is_ok_and(|hash| hash == entry.output_sha256)
         {
+            is_resumed = true;
             resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
         } else {
             let key = key.clone();
@@ -304,9 +331,46 @@ pub fn convert_collection(
                 &mut record,
             )?
         };
+        match converted.action.as_str() {
+            "converted" => converted_count += 1,
+            "copied-original" => fallback_count += 1,
+            _ => {}
+        }
         expected_outputs.push(converted.output.clone());
         files.push(converted);
+        photos.inc(1);
+        if is_resumed {
+            resumed += 1;
+            photos.reset_eta();
+        }
+        let decile = files.len() as u64 * 10 / photo_count;
+        if progress.shows_lines_only() && decile > reported_decile {
+            reported_decile = decile;
+            progress.log(format!(
+                "conversion {}%  {}/{photo_count} photos",
+                decile * 10,
+                files.len()
+            ));
+        }
     }
+    photos.finish_and_clear();
+    progress.log(format!(
+        "✓ conversion  {photo_count} photos{}  {}",
+        if resumed > 0 {
+            format!(" ({resumed} resumed)")
+        } else {
+            String::new()
+        },
+        format_duration(conversion_started.elapsed())
+    ));
+    let extras_started = Instant::now();
+    let extra_count = inventory
+        .images
+        .iter()
+        .map(|image| image_sidecars(image, &inventory.sidecars).len())
+        .sum::<usize>()
+        + unsupported_outputs.len();
+    let extras = progress.bar(extra_count as u64, EXTRAS_TEMPLATE);
     let mut copied_sidecars = Vec::new();
     for (index, image) in inventory.images.iter().enumerate() {
         for sidecar in image_sidecars(image, &inventory.sidecars) {
@@ -337,6 +401,7 @@ pub fn convert_collection(
                 .retain(|artifact| !same_file_path(&artifact.path, &target));
             copied_sidecars.push(target.clone());
             expected_outputs.push(target);
+            extras.inc(1);
         }
     }
     let mut copied_unsupported = Vec::new();
@@ -374,6 +439,14 @@ pub fn convert_collection(
         } else {
             skipped_unsupported.push(file.relative_path);
         }
+        extras.inc(1);
+    }
+    extras.finish_and_clear();
+    if extra_count > 0 {
+        progress.log(format!(
+            "✓ sidecars & unsupported files  {extra_count} files  {}",
+            format_duration(extras_started.elapsed())
+        ));
     }
     remove_stale_state_artifacts(output_root, previous_state.as_ref(), &expected_outputs)?;
     state.previous_artifacts.clear();
