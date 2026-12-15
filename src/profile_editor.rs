@@ -1080,8 +1080,8 @@ impl ProfileEditorState {
                 KeyCode::Enter => {
                     let dim = dimension.trim();
                     let cls = class.trim();
-                    if dim.is_empty() || cls.is_empty() {
-                        *error = Some("dimension and class must not be empty".to_string());
+                    if let Err(err) = validate_fidelity_entry(dim, cls) {
+                        *error = Some(err);
                     } else {
                         let req = FidelityRequirement {
                             dimension: dim.to_string(),
@@ -1525,6 +1525,30 @@ impl ProfileEditorState {
     }
 }
 
+fn validate_fidelity_entry(dimension: &str, class: &str) -> Result<(), String> {
+    match dimension {
+        "chroma" => {
+            if CHROMA_CLASSES.contains(&class) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "chroma class must be one of: {}",
+                    CHROMA_CLASSES.join(", ")
+                ))
+            }
+        }
+        "bit-depth" | "bit_depth" | "bitdepth" => {
+            let digits: String = class.chars().filter(|ch| ch.is_ascii_digit()).collect();
+            if digits.parse::<u32>().is_ok_and(|bits| bits > 0) {
+                Ok(())
+            } else {
+                Err("bit-depth class must include a positive bit depth (e.g. 8bit, 10bit)".into())
+            }
+        }
+        _ => Err("fidelity dimension must be `chroma` or `bit-depth`".to_string()),
+    }
+}
+
 fn default_all_and(constraints: &[MetricConstraint]) -> BoolExpr {
     let ids: Vec<&str> = constraints.iter().map(|c| c.id.as_str()).collect();
     BoolExpr::all_and(&ids)
@@ -1832,6 +1856,33 @@ mod tests {
             picker.handle_key(key(KeyCode::Enter)),
             Some(ProfilePickOutcome::Create("web".to_string()))
         );
+    }
+
+    #[test]
+    fn fidelity_form_rejects_unknown_dimension_or_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            ProfileEditorState::new(QualityProfile::default_named("custom"), dir.path().into());
+        state.handle_key(key(KeyCode::Char('4')));
+        state.handle_key(key(KeyCode::Char('a')));
+        // Mistyped chroma class
+        state.handle_key(key(KeyCode::Down));
+        for _ in 0..20 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "full_chroma");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.modal.is_some());
+        assert_eq!(state.profile.fidelity.len(), 1);
+
+        // Fix to valid chroma class
+        for _ in 0..20 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "source-exact");
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.modal.is_none());
+        assert_eq!(state.profile.fidelity.len(), 2);
     }
 
     #[test]
