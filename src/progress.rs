@@ -137,6 +137,7 @@ impl Deref for Bar {
 #[derive(Clone)]
 struct Average {
     skipped: Arc<AtomicU64>,
+    skipped_seen: u64,
     unit: Option<&'static str>,
     started: Instant,
     now: Instant,
@@ -147,7 +148,13 @@ impl ProgressTracker for Average {
         Box::new(self.clone())
     }
 
-    fn tick(&mut self, _: &ProgressState, now: Instant) {
+    fn tick(&mut self, state: &ProgressState, now: Instant) {
+        // Skips before any real work (e.g. verifying resumed photos) must not count as working time.
+        let skipped = self.skipped.load(Ordering::Relaxed);
+        if skipped != self.skipped_seen && state.pos() <= skipped {
+            self.started = now;
+        }
+        self.skipped_seen = skipped;
         self.now = now;
     }
 
@@ -174,6 +181,7 @@ fn style(template: &str, skipped: &Arc<AtomicU64>) -> ProgressStyle {
     let now = Instant::now();
     let average = |unit| Average {
         skipped: skipped.clone(),
+        skipped_seen: 0,
         unit,
         started: now,
         now,
