@@ -359,7 +359,7 @@ impl ProfileEditorState {
     pub(crate) fn new(profile: QualityProfile, profiles_dir: PathBuf) -> Self {
         let auto_gate = default_all_and(&profile.constraints);
         let gate_auto_and = profile.gate == auto_gate;
-        let custom_gate_text = if profile.gate == BoolExpr::Accept {
+        let custom_gate_text = if gate_auto_and || profile.gate == BoolExpr::Accept {
             String::new()
         } else {
             profile.gate.to_string()
@@ -397,11 +397,6 @@ impl ProfileEditorState {
     fn sync_auto_gate(&mut self) {
         if self.gate_auto_and {
             self.profile.gate = default_all_and(&self.profile.constraints);
-            self.custom_gate_text = if self.profile.gate == BoolExpr::Accept {
-                String::new()
-            } else {
-                self.profile.gate.to_string()
-            };
         }
     }
 
@@ -538,12 +533,27 @@ impl ProfileEditorState {
                     self.gate_auto_and = !self.gate_auto_and;
                     if self.gate_auto_and {
                         self.sync_auto_gate();
+                    } else if self.custom_gate_text.trim().is_empty() {
+                        if self.profile.gate != BoolExpr::Accept {
+                            self.custom_gate_text = self.profile.gate.to_string();
+                        }
+                    } else if let Ok(parsed) = BoolExpr::parse(self.custom_gate_text.trim()) {
+                        self.profile.gate = parsed;
                     }
                     self.dirty = true;
                 }
                 KeyCode::Enter => {
+                    let initial = if self.gate_auto_and && self.custom_gate_text.is_empty() {
+                        if self.profile.gate == BoolExpr::Accept {
+                            String::new()
+                        } else {
+                            self.profile.gate.to_string()
+                        }
+                    } else {
+                        self.custom_gate_text.clone()
+                    };
                     self.modal = Some(Modal::GateInput {
-                        expression: self.custom_gate_text.clone(),
+                        expression: initial,
                         error: None,
                     });
                 }
@@ -1709,6 +1719,33 @@ mod tests {
     }
 
     #[test]
+    fn toggling_gate_mode_preserves_custom_expression() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = QualityProfile::default_named("custom");
+        profile.gate = BoolExpr::parse("ssim_mean or butter_max").unwrap();
+        let mut state = ProfileEditorState::new(profile, dir.path().into());
+        assert!(!state.gate_auto_and);
+
+        state.handle_key(key(KeyCode::Char('2')));
+        // Toggle to Auto-AND
+        state.handle_key(key(KeyCode::Char('m')));
+        assert!(state.gate_auto_and);
+        assert_eq!(
+            state.profile.gate.to_string(),
+            "ssim_mean and ssim_p05 and butter_max"
+        );
+
+        // Toggle back to Custom: custom expression is restored and saved
+        state.handle_key(key(KeyCode::Char('m')));
+        assert!(!state.gate_auto_and);
+        assert_eq!(state.profile.gate.to_string(), "ssim_mean or butter_max");
+
+        state.handle_key(key(KeyCode::Char('s')));
+        let saved = QualityProfile::load(&dir.path().join("custom.kdl")).unwrap();
+        assert_eq!(saved.gate.to_string(), "ssim_mean or butter_max");
+    }
+
+    #[test]
     fn cancelling_gate_edit_preserves_auto_and() {
         let dir = tempfile::tempdir().unwrap();
         let mut state =
@@ -1849,7 +1886,13 @@ mod tests {
             assert!(picker.handle_key(key(KeyCode::Char(ch))).is_none());
         }
         assert!(picker.handle_key(key(KeyCode::Enter)).is_none());
-        assert!(picker.error.as_deref().unwrap_or("").contains("already exists"));
+        assert!(
+            picker
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists")
+        );
     }
 
     #[test]
