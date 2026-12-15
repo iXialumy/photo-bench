@@ -649,12 +649,14 @@ fn optional_number_prop(node: &KdlNode, key: &str) -> Result<Option<f64>> {
 struct BoolExprParser<'a> {
     tokens: Vec<&'a str>,
     position: usize,
+    unexpected: Option<char>,
 }
 
 impl<'a> BoolExprParser<'a> {
     fn new(input: &'a str) -> Self {
         let mut tokens = Vec::new();
         let mut start = None;
+        let mut unexpected = None;
         for (index, character) in input.char_indices() {
             if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
                 if start.is_none() {
@@ -666,6 +668,8 @@ impl<'a> BoolExprParser<'a> {
                 }
                 if matches!(character, '(' | ')' | '!') {
                     tokens.push(&input[index..index + character.len_utf8()]);
+                } else if !character.is_whitespace() && unexpected.is_none() {
+                    unexpected = Some(character);
                 }
             }
         }
@@ -675,10 +679,14 @@ impl<'a> BoolExprParser<'a> {
         Self {
             tokens,
             position: 0,
+            unexpected,
         }
     }
 
     fn parse(mut self) -> Result<BoolExpr> {
+        if let Some(ch) = self.unexpected {
+            bail!("unexpected character `{ch}` in gate expression");
+        }
         let expression = self.parse_or()?;
         if self.position != self.tokens.len() {
             bail!(
@@ -824,6 +832,13 @@ mod tests {
         let expression = BoolExprParser::new("!a").parse().unwrap();
         let outcomes = HashMap::from([("a".to_string(), false)]);
         assert!(expression.evaluate(&outcomes).unwrap());
+    }
+
+    #[test]
+    fn unexpected_characters_in_gate_expression_are_rejected() {
+        assert!(BoolExpr::parse("a and ~b").is_err());
+        assert!(BoolExpr::parse("a && b").is_err());
+        assert!(BoolExpr::parse("a | b").is_err());
     }
 
     #[test]
