@@ -475,14 +475,23 @@ impl QualityProfile {
         Ok(out)
     }
 
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let text = self.to_kdl()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating profiles directory {}", parent.display()))?;
+        }
+        write_file_atomically(path, text.as_bytes())
+            .with_context(|| format!("writing profile {}", path.display()))?;
+        Ok(())
+    }
+
     pub fn save(&self, profiles_dir: &Path) -> Result<PathBuf> {
         validate_profile_name(&self.name)?;
-        let text = self.to_kdl()?;
-        fs::create_dir_all(profiles_dir)
-            .with_context(|| format!("creating profiles directory {}", profiles_dir.display()))?;
         let path = profiles_dir.join(format!("{}.kdl", self.name));
-        write_file_atomically(&path, text.as_bytes())
-            .with_context(|| format!("writing profile {}", path.display()))?;
+        self.save_to_path(&path)?;
         Ok(path)
     }
 

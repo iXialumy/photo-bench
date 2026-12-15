@@ -83,8 +83,10 @@ pub fn pick_profile(
 pub fn edit_profile(
     profile: QualityProfile,
     profiles_dir: &Path,
+    target_path: Option<PathBuf>,
 ) -> io::Result<ProfileEditOutcome> {
-    let mut state = ProfileEditorState::new(profile, profiles_dir.to_path_buf());
+    let mut state =
+        ProfileEditorState::new_with_path(profile, profiles_dir.to_path_buf(), target_path);
     let mut guard = TerminalGuard::enter()?;
     loop {
         guard.terminal.draw(|frame| state.render(frame))?;
@@ -345,6 +347,7 @@ enum Modal {
 pub(crate) struct ProfileEditorState {
     profile: QualityProfile,
     profiles_dir: PathBuf,
+    target_path: Option<PathBuf>,
     section: Section,
     selected_row: [usize; 5],
     gate_auto_and: bool,
@@ -356,7 +359,16 @@ pub(crate) struct ProfileEditorState {
 }
 
 impl ProfileEditorState {
+    #[cfg(test)]
     pub(crate) fn new(profile: QualityProfile, profiles_dir: PathBuf) -> Self {
+        Self::new_with_path(profile, profiles_dir, None)
+    }
+
+    pub(crate) fn new_with_path(
+        profile: QualityProfile,
+        profiles_dir: PathBuf,
+        target_path: Option<PathBuf>,
+    ) -> Self {
         let auto_gate = default_all_and(&profile.constraints);
         let gate_auto_and = profile.gate == auto_gate;
         let custom_gate_text = if gate_auto_and || profile.gate == BoolExpr::Accept {
@@ -367,6 +379,7 @@ impl ProfileEditorState {
         Self {
             profile,
             profiles_dir,
+            target_path,
             section: Section::Constraints,
             selected_row: [0; 5],
             gate_auto_and,
@@ -405,10 +418,16 @@ impl ProfileEditorState {
             self.status_message = Some(format!("Cannot save: {err}"));
             return;
         }
-        match self.profile.save(&self.profiles_dir) {
+        let result = if let Some(path) = self.target_path.clone() {
+            self.profile.save_to_path(&path).map(|()| path)
+        } else {
+            self.profile.save(&self.profiles_dir)
+        };
+        match result {
             Ok(path) => {
                 self.dirty = false;
                 self.status_message = Some(format!("Saved {}", path.display()));
+                self.target_path = Some(path.clone());
                 self.saved_path = Some(path);
             }
             Err(err) => {
@@ -723,11 +742,12 @@ impl ProfileEditorState {
                 KeyCode::Esc => keep_modal = false,
                 KeyCode::Enter => {
                     let new_name = name.trim().to_string();
+                    let destination = self.profiles_dir.join(format!("{new_name}.kdl"));
                     if let Err(err) = validate_profile_name(&new_name) {
                         *confirm_overwrite = None;
                         *error = Some(err.to_string());
-                    } else if new_name != self.profile.name
-                        && self.profiles_dir.join(format!("{new_name}.kdl")).exists()
+                    } else if destination.exists()
+                        && self.target_path.as_deref() != Some(destination.as_path())
                         && confirm_overwrite.as_deref() != Some(new_name.as_str())
                     {
                         *confirm_overwrite = Some(new_name.clone());
@@ -744,6 +764,7 @@ impl ProfileEditorState {
                                 Ok(path) => {
                                     self.dirty = false;
                                     self.status_message = Some(format!("Saved {}", path.display()));
+                                    self.target_path = Some(path.clone());
                                     self.saved_path = Some(path);
                                     keep_modal = false;
                                 }
@@ -1875,6 +1896,39 @@ mod tests {
         type_text(&mut state, "4096");
         state.handle_key(key(KeyCode::Enter));
         assert_eq!(state.profile.size_reduction.bytes, Some(4096));
+    }
+
+    #[test]
+    fn saving_external_target_path_writes_back_without_overwriting_managed_profile() {
+        let managed_dir = tempfile::tempdir().unwrap();
+        let external_dir = tempfile::tempdir().unwrap();
+        let managed = QualityProfile::default_named("default");
+        managed.save(managed_dir.path()).unwrap();
+
+        let external_path = external_dir.path().join("custom.kdl");
+        let mut external = QualityProfile::default_named("default");
+        external.size_reduction.percent = Some(15.0);
+        external.save_to_path(&external_path).unwrap();
+
+        let mut state = ProfileEditorState::new_with_path(
+            external,
+            managed_dir.path().into(),
+            Some(external_path.clone()),
+        );
+        state.handle_key(key(KeyCode::Char('5')));
+        state.handle_key(key(KeyCode::Enter));
+        for _ in 0..10 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "25");
+        state.handle_key(key(KeyCode::Enter));
+        state.handle_key(key(KeyCode::Char('s')));
+
+        let reloaded_external = QualityProfile::load(&external_path).unwrap();
+        assert_eq!(reloaded_external.size_reduction.percent, Some(25.0));
+        let reloaded_managed =
+            QualityProfile::load(&managed_dir.path().join("default.kdl")).unwrap();
+        assert_eq!(reloaded_managed.size_reduction.percent, Some(5.0));
     }
 
     #[test]

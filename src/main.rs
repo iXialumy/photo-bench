@@ -306,10 +306,10 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
             if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                 bail!("`photo-bench profile edit` requires an interactive terminal (TTY)");
             }
-            let target = match name {
+            let (target, create_only) = match name {
                 Some(name) => {
                     validate_profile_name(&name)?;
-                    name
+                    (name, false)
                 }
                 None => {
                     let profiles = QualityProfile::list_profile_names(&paths.profiles_dir)?;
@@ -318,16 +318,17 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
                         pick_profile(&profiles, &default_name, false),
                         "profile selection cancelled",
                     )? {
-                        ProfilePickOutcome::Edit(selected)
-                        | ProfilePickOutcome::Use(selected)
-                        | ProfilePickOutcome::Create(selected) => selected,
+                        ProfilePickOutcome::Edit(selected) | ProfilePickOutcome::Use(selected) => {
+                            (selected, false)
+                        }
+                        ProfilePickOutcome::Create(selected) => (selected, true),
                         ProfilePickOutcome::Cancel => return Ok(()),
                     }
                 }
             };
-            let initial = load_or_init_profile(paths, &target)?;
+            let (initial, target_path) = load_or_init_profile(paths, &target, create_only)?;
             let outcome = map_tui_result(
-                edit_profile(initial, &paths.profiles_dir),
+                edit_profile(initial, &paths.profiles_dir, target_path),
                 "profile editor cancelled",
             )?;
             if let Some(saved_path) = outcome.saved_path {
@@ -353,13 +354,24 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
     Ok(())
 }
 
-fn load_or_init_profile(paths: &AppPaths, name: &str) -> Result<QualityProfile> {
+fn load_or_init_profile(
+    paths: &AppPaths,
+    name: &str,
+    create_only: bool,
+) -> Result<(QualityProfile, Option<PathBuf>)> {
+    if create_only {
+        validate_profile_name(name)?;
+        return Ok((QualityProfile::default_named(name), None));
+    }
+
     let existing_path = if !name.contains(['/', '\\'])
         && !name.contains("..")
         && paths.profiles_dir.join(format!("{name}.kdl")).is_file()
     {
         Some(paths.profiles_dir.join(format!("{name}.kdl")))
-    } else if Path::new(name).is_file() {
+    } else if (name.contains('/') || name.contains('\\') || name.ends_with(".kdl"))
+        && Path::new(name).is_file()
+    {
         Some(PathBuf::from(name))
     } else {
         None
@@ -369,32 +381,11 @@ fn load_or_init_profile(paths: &AppPaths, name: &str) -> Result<QualityProfile> 
         let mut profile = QualityProfile::load(&path)?;
         if validate_profile_name(name).is_ok() {
             profile.name = name.to_string();
-        } else if validate_profile_name(&profile.name).is_err() {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("custom");
-            let sanitized: String = stem
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                        ch
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let trimmed = sanitized.trim_start_matches('.').replace("..", "-");
-            profile.name = if validate_profile_name(&trimmed).is_ok() {
-                trimmed
-            } else {
-                "custom".to_string()
-            };
         }
-        Ok(profile)
+        Ok((profile, Some(path)))
     } else {
         validate_profile_name(name)?;
-        Ok(QualityProfile::default_named(name))
+        Ok((QualityProfile::default_named(name), None))
     }
 }
 
@@ -1047,9 +1038,9 @@ fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<
     match pick {
         ProfilePickOutcome::Use(name) => Ok(resolve_picked_profile(paths, &name)),
         ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
-            let initial = load_or_init_profile(paths, &name)?;
+            let (initial, target_path) = load_or_init_profile(paths, &name, is_create)?;
             let outcome = map_tui_result(
-                edit_profile(initial, &paths.profiles_dir),
+                edit_profile(initial, &paths.profiles_dir, target_path),
                 "profile editor cancelled",
             )?;
             if let Some(saved_path) = outcome.saved_path {
