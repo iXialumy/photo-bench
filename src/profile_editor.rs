@@ -532,7 +532,6 @@ impl ProfileEditorState {
                     self.dirty = true;
                 }
                 KeyCode::Enter => {
-                    self.gate_auto_and = false;
                     self.modal = Some(Modal::GateInput {
                         expression: self.custom_gate_text.clone(),
                         error: None,
@@ -858,6 +857,7 @@ impl ProfileEditorState {
                         if self.profile.constraints.is_empty() {
                             self.profile.gate = BoolExpr::Accept;
                             self.custom_gate_text.clear();
+                            self.gate_auto_and = false;
                             self.dirty = true;
                             keep_modal = false;
                         } else {
@@ -883,6 +883,7 @@ impl ProfileEditorState {
                                 } else {
                                     self.profile.gate = parsed;
                                     self.custom_gate_text = trimmed.to_string();
+                                    self.gate_auto_and = false;
                                     self.dirty = true;
                                     keep_modal = false;
                                 }
@@ -1656,6 +1657,24 @@ mod tests {
         state.handle_key(key(KeyCode::Char('d')));
         assert_eq!(state.profile.constraints.len(), 3);
         assert!(!state.profile.gate.to_string().contains("rule_4"));
+    }
+
+    #[test]
+    fn cancelling_gate_edit_preserves_auto_and() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            ProfileEditorState::new(QualityProfile::default_named("custom"), dir.path().into());
+        assert!(state.gate_auto_and);
+
+        state.handle_key(key(KeyCode::Char('2')));
+        state.handle_key(key(KeyCode::Enter));
+        state.handle_key(key(KeyCode::Esc));
+        assert!(state.gate_auto_and);
+
+        state.handle_key(key(KeyCode::Char('1')));
+        state.handle_key(key(KeyCode::Char('a')));
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.profile.gate.to_string().contains("rule_4"));
     }
 
     #[test]
