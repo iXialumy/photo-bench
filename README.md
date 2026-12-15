@@ -67,6 +67,8 @@ photo-bench benchmark ./photos ./photos.bench --codecs jxl,avif,webp,mozjpeg
 photo-bench convert ./photos ./immich-import --benchmark ./photos.bench
 photo-bench profile list
 photo-bench profile default
+photo-bench profile edit [name]
+photo-bench profile delete <name>
 ```
 
 A benchmark workdir is resumable. Conversion also keeps per-file state in the output directory, so an interrupted conversion can be rerun safely.
