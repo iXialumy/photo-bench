@@ -328,6 +328,7 @@ enum Modal {
     },
     SaveAsPrompt {
         name: String,
+        confirm_overwrite: Option<String>,
         error: Option<String>,
     },
     ConfirmDiscard,
@@ -436,6 +437,7 @@ impl ProfileEditorState {
             KeyCode::Char('S') | KeyCode::Char('A') => {
                 self.modal = Some(Modal::SaveAsPrompt {
                     name: self.profile.name.clone(),
+                    confirm_overwrite: None,
                     error: None,
                 });
             }
@@ -695,12 +697,25 @@ impl ProfileEditorState {
                 }
                 _ => {}
             },
-            Modal::SaveAsPrompt { name, error } => match key.code {
+            Modal::SaveAsPrompt {
+                name,
+                confirm_overwrite,
+                error,
+            } => match key.code {
                 KeyCode::Esc => keep_modal = false,
                 KeyCode::Enter => {
                     let new_name = name.trim().to_string();
                     if let Err(err) = validate_profile_name(&new_name) {
+                        *confirm_overwrite = None;
                         *error = Some(err.to_string());
+                    } else if new_name != self.profile.name
+                        && self.profiles_dir.join(format!("{new_name}.kdl")).exists()
+                        && confirm_overwrite.as_deref() != Some(new_name.as_str())
+                    {
+                        *confirm_overwrite = Some(new_name.clone());
+                        *error = Some(format!(
+                            "Profile `{new_name}` already exists. Press Enter again to overwrite."
+                        ));
                     } else {
                         let old_name = std::mem::replace(&mut self.profile.name, new_name);
                         if let Err(err) = self.current_validation() {
@@ -724,10 +739,12 @@ impl ProfileEditorState {
                 }
                 KeyCode::Backspace => {
                     name.pop();
+                    *confirm_overwrite = None;
                     *error = None;
                 }
                 KeyCode::Char(ch) => {
                     name.push(ch);
+                    *confirm_overwrite = None;
                     *error = None;
                 }
                 _ => {}
@@ -1383,7 +1400,7 @@ impl ProfileEditorState {
                     area,
                 );
             }
-            Modal::SaveAsPrompt { name, error } => {
+            Modal::SaveAsPrompt { name, error, .. } => {
                 render_text_prompt(
                     frame,
                     "save profile as",
@@ -1745,6 +1762,33 @@ mod tests {
         state.handle_key(key(KeyCode::Enter));
         assert_eq!(state.profile.name, "archive");
         assert!(dir.path().join("archive.kdl").is_file());
+    }
+
+    #[test]
+    fn save_as_requires_confirmation_before_overwriting_existing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut existing = QualityProfile::default_named("archive");
+        existing.size_reduction.percent = Some(15.0);
+        existing.save(dir.path()).unwrap();
+
+        let mut state =
+            ProfileEditorState::new(QualityProfile::default_named("custom"), dir.path().into());
+        state.handle_key(key(KeyCode::Char('S')));
+        for _ in 0..16 {
+            state.handle_key(key(KeyCode::Backspace));
+        }
+        type_text(&mut state, "archive");
+        // First Enter warns without overwriting
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.modal.is_some());
+        let still_existing = QualityProfile::load(&dir.path().join("archive.kdl")).unwrap();
+        assert_eq!(still_existing.size_reduction.percent, Some(15.0));
+
+        // Second Enter confirms overwrite
+        state.handle_key(key(KeyCode::Enter));
+        assert!(state.modal.is_none());
+        let overwritten = QualityProfile::load(&dir.path().join("archive.kdl")).unwrap();
+        assert_eq!(overwritten.size_reduction.percent, Some(5.0));
     }
 
     #[test]
