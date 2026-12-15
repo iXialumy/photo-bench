@@ -374,10 +374,13 @@ fn run_scan(input: &Path) -> Result<()> {
 }
 
 fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> {
-    let profile_path = if Path::new(profile_name).is_file() {
+    let saved_path = paths.profiles_dir.join(format!("{profile_name}.kdl"));
+    let profile_path = if saved_path.is_file() {
+        saved_path
+    } else if Path::new(profile_name).is_file() {
         PathBuf::from(profile_name)
     } else {
-        paths.profiles_dir.join(format!("{profile_name}.kdl"))
+        saved_path
     };
     if profile_path.is_file() {
         QualityProfile::load(&profile_path)
@@ -997,7 +1000,7 @@ fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<
         "profile selection cancelled",
     )?;
     match pick {
-        ProfilePickOutcome::Use(name) => Ok(name),
+        ProfilePickOutcome::Use(name) => Ok(resolve_picked_profile(paths, &name)),
         ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
             let initial = load_or_init_profile(paths, &name)?;
             let outcome = map_tui_result(
@@ -1012,9 +1015,18 @@ fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<
             if outcome.saved_path.is_none() && !file_exists && final_name != "default" {
                 bail!("new quality profile `{final_name}` was not saved");
             }
-            Ok(final_name)
+            Ok(resolve_picked_profile(paths, &final_name))
         }
         ProfilePickOutcome::Cancel => bail!("profile selection cancelled"),
+    }
+}
+
+fn resolve_picked_profile(paths: &AppPaths, name: &str) -> String {
+    let saved = paths.profiles_dir.join(format!("{name}.kdl"));
+    if saved.is_file() {
+        saved.to_string_lossy().into_owned()
+    } else {
+        name.to_string()
     }
 }
 
