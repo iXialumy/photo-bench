@@ -7,9 +7,8 @@ use crate::pipeline::{
     source_has_orientation_transform,
 };
 use crate::profile::{MetricStat, QualityProfile, RequirementStrength};
-use crate::progress::{Progress, format_duration};
+use crate::progress::{Bar, Progress, format_duration};
 use anyhow::{Context, Result, bail};
-use indicatif::ProgressBar;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,10 +20,11 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const TOTAL_TEMPLATE: &str =
-    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} encodes  {rate}  eta {eta}  {elapsed}";
-const FIDELITY_TEMPLATE: &str = "  {prefix:<26} [{bar:30}] {pos}/{len}  {rate}";
+    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} encodes  {encode_rate}  eta {avg_eta}  {elapsed}";
+const FIDELITY_TEMPLATE: &str =
+    "  {prefix:<20} [{bar:24}] {pos}/{len}  {encode_rate}  eta {avg_eta}";
 const REFERENCES_TEMPLATE: &str =
-    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} images  eta {eta}  {elapsed}";
+    "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} images  eta {avg_eta}  {elapsed}";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariantMeasurement {
@@ -321,7 +321,7 @@ fn filter_codecs(seeds: &mut Vec<EncoderSeed>, allowlist: &[String]) -> Result<(
 
 struct PassProgress<'a> {
     progress: &'a Progress,
-    total: &'a ProgressBar,
+    total: &'a Bar,
 }
 
 #[derive(Default)]
@@ -333,7 +333,7 @@ struct CodecPass {
     started: Option<Instant>,
     /// Encode count and cached count per fidelity class.
     fidelity: BTreeMap<FidelityClass, (u64, u64)>,
-    bars: BTreeMap<FidelityClass, ProgressBar>,
+    bars: BTreeMap<FidelityClass, Bar>,
 }
 
 impl CodecPass {
@@ -405,10 +405,7 @@ fn evaluate_seeds(
     let PassProgress { progress, total } = *passes;
     total.set_message(pass.to_string());
     total.inc_length((tasks.len() + reused.len()) as u64);
-    if !reused.is_empty() {
-        total.inc(reused.len() as u64);
-        total.reset_eta();
-    }
+    total.skip(reused.len() as u64);
     for (codec, state) in &codecs {
         if state.remaining == 0 {
             progress.log(state.summary(*codec, pass));
@@ -428,8 +425,7 @@ fn evaluate_seeds(
                     for (fidelity, (encodes, cached)) in &codec.fidelity {
                         let bar = progress.detail_bar(*encodes, FIDELITY_TEMPLATE, total);
                         bar.set_prefix(format!("{} {fidelity}", seed.codec));
-                        bar.set_position(*cached);
-                        bar.reset_eta();
+                        bar.skip(*cached);
                         codec.bars.insert(*fidelity, bar);
                     }
                 }

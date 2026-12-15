@@ -3,8 +3,8 @@ use crate::progress::{Progress, format_duration};
 use std::time::Instant;
 
 const CONVERSION_TEMPLATE: &str =
-    "{spinner} converting [{bar:30}] {pos}/{len} photos  {photo_rate}  eta {eta}  {elapsed}";
-const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:30}] {pos}/{len} photos  {photo_rate}  eta {eta}  {elapsed}\n  {wide_msg}";
+    "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}";
+const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}\n  {wide_msg}";
 const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
 use crate::input::{InputImage, UnsupportedFile, scan_collection_excluding};
@@ -338,10 +338,11 @@ pub fn convert_collection(
         }
         expected_outputs.push(converted.output.clone());
         files.push(converted);
-        photos.inc(1);
         if is_resumed {
             resumed += 1;
-            photos.reset_eta();
+            photos.skip(1);
+        } else {
+            photos.inc(1);
         }
         let decile = files.len() as u64 * 10 / photo_count;
         if progress.shows_lines_only() && decile > reported_decile {
