@@ -360,7 +360,9 @@ impl QualityProfile {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_profile_name(&self.name)?;
+        if self.name.trim().is_empty() {
+            bail!("profile name must not be empty");
+        }
         let mut unique_ids = std::collections::HashSet::new();
         for constraint in &self.constraints {
             validate_constraint_id(&constraint.id)?;
@@ -932,6 +934,18 @@ mod tests {
     fn default_profile_round_trips_identically() {
         let profile = QualityProfile::parse(QualityProfile::default_text()).unwrap();
         assert_eq!(profile.to_kdl().unwrap(), QualityProfile::default_text());
+    }
+
+    #[test]
+    fn profile_with_spaces_in_name_parses_and_validates() {
+        let profile = QualityProfile::parse(
+            r##"profile "Family Archive" {
+  constraint "ssim_mean" metric="ssimulacra2" statistic="mean" op=">=" value=95.0
+}"##,
+        )
+        .unwrap();
+        assert_eq!(profile.name, "Family Archive");
+        assert!(profile.to_kdl().is_ok());
     }
 
     #[test]
