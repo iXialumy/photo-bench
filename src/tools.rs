@@ -1,10 +1,13 @@
 use crate::config::AppPaths;
+use crate::progress::{Progress, format_duration};
 use anyhow::{Context, Result, bail};
+use indicatif::ProgressBar;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolSource {
@@ -239,23 +242,72 @@ pub fn missing_tools(statuses: &[ToolStatus]) -> Vec<String> {
         .collect()
 }
 
-pub fn install_missing(paths: &AppPaths, statuses: &[ToolStatus]) -> Result<Vec<String>> {
+pub fn install_missing(
+    paths: &AppPaths,
+    statuses: &[ToolStatus],
+    progress: &Progress,
+) -> Result<Vec<String>> {
     let missing = missing_tools(statuses);
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    let mut installed = Vec::new();
-    for package in packages() {
-        let needed: Vec<_> = package
-            .provides
+    let jobs: Vec<(PackageSpec, Vec<&'static str>)> = packages()
+        .into_iter()
+        .filter_map(|package| {
+            let needed: Vec<_> = package
+                .provides
+                .iter()
+                .copied()
+                .filter(|tool| missing.iter().any(|missing| missing == tool))
+                .collect();
+            (!needed.is_empty()).then_some((package, needed))
+        })
+        .collect();
+    let overall = progress.bar(
+        jobs.len() as u64,
+        "{spinner} installing [{bar:30}] {pos}/{len} packages  {elapsed}",
+    );
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
             .iter()
-            .filter(|tool| missing.iter().any(|missing| missing == *tool))
+            .map(|(package, _)| {
+                let row = progress.detail_bar(0, "  {spinner} {prefix:<20} {msg}", &overall);
+                row.set_prefix(format!("{} {:.12}", package.id, package.version));
+                let overall = &overall;
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = install_package(paths, package, &row);
+                    row.finish_and_clear();
+                    overall.inc(1);
+                    progress.log(match &result {
+                        Ok(()) => format!(
+                            "✓ {} {}  {}",
+                            package.id,
+                            package.version,
+                            format_duration(started.elapsed())
+                        ),
+                        Err(error) => format!("✗ {} {}: {error:#}", package.id, package.version),
+                    });
+                    result
+                })
+            })
             .collect();
-        if needed.is_empty() {
-            continue;
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("tool install thread panicked"))
+            .collect()
+    });
+    overall.finish_and_clear();
+    let mut installed = Vec::new();
+    let mut errors = Vec::new();
+    for ((package, needed), result) in jobs.iter().zip(results) {
+        match result {
+            Ok(()) => installed.extend(needed.iter().map(|tool| tool.to_string())),
+            Err(error) => errors.push(format!("{}: {error:#}", package.id)),
         }
-        install_package(paths, &package)?;
-        installed.extend(needed.into_iter().map(|tool| tool.to_string()));
+    }
+    if !errors.is_empty() {
+        bail!("tool installation failed: {}", errors.join("; "));
     }
 
     let still_missing: Vec<_> = missing
@@ -275,7 +327,7 @@ pub fn install_missing(paths: &AppPaths, statuses: &[ToolStatus]) -> Result<Vec<
     Ok(installed)
 }
 
-fn install_package(paths: &AppPaths, package: &PackageSpec) -> Result<()> {
+fn install_package(paths: &AppPaths, package: &PackageSpec, step: &ProgressBar) -> Result<()> {
     paths.ensure_dirs()?;
     let downloads = paths.tool_cache.join("downloads");
     let packages_dir = paths.tool_cache.join("packages");
@@ -291,8 +343,10 @@ fn install_package(paths: &AppPaths, package: &PackageSpec) -> Result<()> {
         archive_extension(package.archive)
     ));
     if !archive_path.exists() {
+        step.set_message("downloading");
         download(package.url, &archive_path)?;
     }
+    step.set_message("verifying");
     if let Err(error) = verify_sha256(&archive_path, package.sha256) {
         let _ = fs::remove_file(&archive_path);
         return Err(error
@@ -304,7 +358,12 @@ fn install_package(paths: &AppPaths, package: &PackageSpec) -> Result<()> {
         fs::remove_dir_all(&package_dir)?;
     }
     fs::create_dir_all(&package_dir)?;
+    step.set_message("extracting");
     extract_package(package, &archive_path, &package_dir)?;
+    step.set_message(match package.archive {
+        ArchiveKind::MozjpegSource => "building",
+        _ => "installing",
+    });
     install_provided_tools(package, &package_dir, &bin_dir)?;
     Ok(())
 }

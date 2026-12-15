@@ -80,6 +80,6 @@ _Avoid_: finalist, candidate setting
 A conversion result where the original file is copied unchanged because the converted output did not satisfy the configured per-file size-reduction policy.
 _Avoid_: skipped conversion, passthrough
 
-**Chroma behavior class**:
-A codec output behavior category such as full chroma or quarter chroma used for fidelity-matched comparison.
-_Avoid_: subsampling mode, color format
+**Fidelity class**:
+A codec output behavior category, such as full chroma, quarter chroma, or source-exact, used for fidelity-matched comparison.
+_Avoid_: chroma behavior class, subsampling mode, color format
