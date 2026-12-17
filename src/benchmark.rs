@@ -306,6 +306,14 @@ fn prepare_references(
         if references.contains_key(&image.sha256) {
             continue;
         }
+        let current_sha256 = crate::input::sha256_file(&image.path)
+            .with_context(|| format!("hashing source image {}", image.path.display()))?;
+        if current_sha256 != image.sha256 {
+            bail!(
+                "source image {} changed since scan; re-run benchmark",
+                image.path.display()
+            );
+        }
         let output = workdir
             .join("references")
             .join(format!("{}.png", image.sha256));
@@ -1486,5 +1494,39 @@ mod tests {
         let lossless = crate::codec::jpeg_xl_lossless_seed();
         assert!(estimate_task_memory(&lossy, &image) > 5 * GIB);
         assert!(estimate_task_memory(&lossless, &image) < estimate_task_memory(&lossy, &image));
+    }
+
+    #[test]
+    fn prepare_references_rejects_modified_source_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("photo.png");
+        let workdir = directory.path().join("work");
+        let file = fs::File::create(&source).unwrap();
+        let mut encoder = png::Encoder::new(file, 8, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[128; 8 * 8 * 3]).unwrap();
+        drop(writer);
+
+        let image = InputImage {
+            path: source.clone(),
+            relative_path: PathBuf::from("photo.png"),
+            size_bytes: fs::metadata(&source).unwrap().len(),
+            width: 8,
+            height: 8,
+            sha256: "stale-hash".into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+            has_alpha: false,
+        };
+        let error = prepare_references(&[image], &[], &workdir, &Progress::off()).unwrap_err();
+        assert!(error.to_string().contains("changed since scan"));
     }
 }
