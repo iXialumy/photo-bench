@@ -1,3 +1,4 @@
+use crate::progress::{Progress, format_duration};
 use anyhow::{Context, Result, bail};
 use image::{
     DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
@@ -11,7 +12,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use walkdir::WalkDir;
+
+const SCAN_TEMPLATE: &str =
+    "{spinner} scanning [{wide_bar}] {pos}/{len} files  {photo_rate}  eta {avg_eta}  {elapsed}";
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "tif", "tiff"];
 
@@ -59,9 +64,19 @@ pub fn scan_collection_excluding(
     root: &Path,
     excluded_roots: &[PathBuf],
 ) -> Result<InputInventory> {
+    scan_collection_with_progress(root, excluded_roots, &Progress::off())
+}
+
+pub fn scan_collection_with_progress(
+    root: &Path,
+    excluded_roots: &[PathBuf],
+    progress: &Progress,
+) -> Result<InputInventory> {
     if !root.is_dir() {
         bail!("input directory {} does not exist", root.display());
     }
+    let started = Instant::now();
+    let discovery = progress.spinner("discovering files...");
     let mut images = Vec::new();
     let mut unsupported = Vec::new();
     let mut sidecars = Vec::new();
@@ -78,10 +93,17 @@ pub fn scan_collection_excluding(
                 continue;
             }
             paths.push(path.to_path_buf());
+            if paths.len() % 64 == 0 {
+                discovery.set_message(format!("discovering files ({})...", paths.len()));
+            }
         }
     }
+    discovery.finish_and_clear();
     paths.sort();
-    for path in paths {
+    let total_files = paths.len() as u64;
+    let bar = progress.bar(total_files, SCAN_TEMPLATE);
+    let mut reported_decile = 0u64;
+    for (index, path) in paths.into_iter().enumerate() {
         let relative_path = path.strip_prefix(root)?.to_path_buf();
         let size_bytes = fs::metadata(&path)?.len();
         let extension = path
@@ -111,7 +133,25 @@ pub fn scan_collection_excluding(
                 size_bytes,
             });
         }
+        bar.inc(1);
+        if total_files > 0 && progress.shows_lines_only() {
+            let done = (index + 1) as u64;
+            let decile = done * 10 / total_files;
+            if decile > reported_decile {
+                reported_decile = decile;
+                progress.log(format!(
+                    "scanning {}%  {done}/{total_files} files",
+                    decile * 10
+                ));
+            }
+        }
     }
+    bar.finish_and_clear();
+    progress.log(format!(
+        "✓ scan  {} images  {}",
+        images.len(),
+        format_duration(started.elapsed())
+    ));
     Ok(InputInventory {
         images,
         unsupported,
@@ -409,9 +449,20 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
     Ok((image, icc, false))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(Sha256::digest(&bytes)
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())

@@ -4,7 +4,7 @@ use photo_bench::benchmark::{AggregateEvaluation, BenchmarkOutcome, run_benchmar
 use photo_bench::config::{AppConfig, AppPaths};
 use photo_bench::conversion::{ConversionOptions, convert_collection, write_report_files};
 use photo_bench::db::BenchmarkDatabase;
-use photo_bench::input::{scan_collection, scan_collection_excluding};
+use photo_bench::input::{InputInventory, scan_collection_with_progress};
 use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::{QualityProfile, validate_profile_name};
 use photo_bench::profile_editor::{ProfilePickOutcome, edit_profile, pick_profile};
@@ -165,7 +165,7 @@ fn run() -> Result<()> {
     match cli.command {
         Some(Commands::Tools { action }) => run_tools(&paths, action, progress),
         Some(Commands::Config { action }) => run_config(&paths, action),
-        Some(Commands::Scan { input }) => run_scan(&input),
+        Some(Commands::Scan { input }) => run_scan(&input, progress),
         Some(Commands::Benchmark {
             input,
             workdir,
@@ -178,6 +178,7 @@ fn run() -> Result<()> {
                 &workdir,
                 profile.as_deref(),
                 codecs,
+                None,
                 progress,
             )?;
             print_benchmark_outcome(&outcome);
@@ -397,15 +398,19 @@ fn map_tui_result<T>(result: io::Result<T>, cancel_message: &str) -> Result<T> {
     }
 }
 
-fn run_scan(input: &Path) -> Result<()> {
-    let inventory = scan_collection(input)?;
+fn run_scan(input: &Path, progress: &Progress) -> Result<()> {
+    let inventory = scan_collection_with_progress(input, &[], progress)?;
+    print_scan_summary(&inventory);
+    Ok(())
+}
+
+fn print_scan_summary(inventory: &InputInventory) {
     println!("supported images: {}", inventory.images.len());
     println!("sidecars: {}", inventory.sidecars.len());
     println!("unsupported files: {}", inventory.unsupported.len());
     for (chroma, count) in photo_bench::input::source_chroma_summary(&inventory.images) {
         println!("source chroma {chroma}: {count}");
     }
-    Ok(())
 }
 
 fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> {
@@ -449,6 +454,7 @@ fn execute_benchmark(
     workdir: &Path,
     profile_name: Option<&str>,
     codecs: Vec<String>,
+    pre_scanned: Option<InputInventory>,
     progress: &Progress,
 ) -> Result<BenchmarkOutcome> {
     let mut config = AppConfig::load(paths)?;
@@ -460,7 +466,10 @@ fn execute_benchmark(
     let input = input.canonicalize()?;
     fs::create_dir_all(workdir)?;
     let workdir = &workdir.canonicalize()?;
-    let inventory = scan_collection_excluding(&input, std::slice::from_ref(workdir))?;
+    let inventory = match pre_scanned {
+        Some(inventory) => inventory,
+        None => scan_collection_with_progress(&input, std::slice::from_ref(workdir), progress)?,
+    };
     let required_tools =
         benchmark_required_tools(&input, &config.codecs.allowlist, &inventory, &profile)?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
@@ -955,7 +964,10 @@ fn guided_workflow(
     {
         bail!("input and output directories must not overlap");
     }
-    run_scan(&input)?;
+    let workdir = benchmark_workdir_for_output(&output);
+    let excluded: Vec<PathBuf> = workdir.canonicalize().ok().into_iter().collect();
+    let inventory = scan_collection_with_progress(&input_canonical, &excluded, progress)?;
+    print_scan_summary(&inventory);
     let config = AppConfig::load(paths)?;
     if codecs.is_empty() {
         codecs = config.codecs.allowlist;
@@ -983,7 +995,6 @@ fn guided_workflow(
                 .collect();
         }
     }
-    let workdir = benchmark_workdir_for_output(&output);
     println!("benchmark workdir: {}", workdir.display());
     let outcome = execute_benchmark(
         paths,
@@ -991,6 +1002,7 @@ fn guided_workflow(
         &workdir,
         selected_profile.as_deref(),
         codecs,
+        Some(inventory),
         progress,
     )?;
     print_benchmark_outcome(&outcome);

@@ -3,8 +3,8 @@ use crate::config::AppConfig;
 use crate::input::{InputImage, InputInventory, select_benchmark_images, write_canonical_png};
 use crate::metrics::measure;
 use crate::pipeline::{
-    ToolPaths, decode_for_metric, encode_image, encoder_input_mode, prepare_intermediate,
-    source_has_orientation_transform,
+    ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
+    prepare_intermediate_with_reference, source_has_orientation_transform,
 };
 use crate::profile::{MetricStat, QualityProfile, RequirementStrength};
 use crate::progress::{Bar, Progress, format_duration};
@@ -16,8 +16,13 @@ use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const FALLBACK_TOTAL_MEMORY: u64 = 8 * GIB;
+const LIVE_MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 const TOTAL_TEMPLATE: &str =
     "{spinner} {msg:<22} [{wide_bar}] {pos}/{len} encodes  {encode_rate}  eta {avg_eta}  {elapsed}";
@@ -140,6 +145,11 @@ pub fn run_benchmark(
         progress,
         total: &total,
     };
+    let memory_gate = MemoryGate::for_system();
+    let variants_root = workdir_canonical
+        .join(".photo-bench-private")
+        .join("variants");
+    let _ = fs::remove_dir_all(&variants_root);
     let screening_started = Instant::now();
     let mut measurements = evaluate_seeds(
         &seeds,
@@ -147,9 +157,11 @@ pub fn run_benchmark(
         Stage::Screening,
         "screening",
         &references,
+        &variants_root,
         tools,
         cached,
         sink,
+        &memory_gate,
         &passes,
     )?;
     let mut screening_evaluations =
@@ -164,9 +176,11 @@ pub fn run_benchmark(
             Stage::Screening,
             "screening · refine 1",
             &references,
+            &variants_root,
             tools,
             cached,
             sink,
+            &memory_gate,
             &passes,
         )?;
         measurements.extend(refined);
@@ -207,9 +221,11 @@ pub fn run_benchmark(
             Stage::Validation,
             "validation",
             &references,
+            &variants_root,
             tools,
             cached,
             sink,
+            &memory_gate,
             &passes,
         )?
     };
@@ -235,9 +251,11 @@ pub fn run_benchmark(
             Stage::Validation,
             &format!("validation · refine {validation_pass}"),
             &references,
+            &variants_root,
             tools,
             cached,
             sink,
+            &memory_gate,
             &passes,
         )?;
         validation_measurements.extend(refined);
@@ -247,6 +265,7 @@ pub fn run_benchmark(
             break;
         }
     }
+    let _ = fs::remove_dir_all(&variants_root);
     total.finish_and_clear();
     progress.log(format!(
         "✓ validation  {} encodes{}  {}",
@@ -368,9 +387,11 @@ fn evaluate_seeds(
     stage: Stage,
     pass: &str,
     references: &HashMap<String, PathBuf>,
+    variants_root: &Path,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
+    memory_gate: &MemoryGate,
     passes: &PassProgress<'_>,
 ) -> Result<Vec<VariantMeasurement>> {
     let mut reused = Vec::new();
@@ -415,6 +436,7 @@ fn evaluate_seeds(
     let mut measured: Vec<_> = tasks
         .par_iter()
         .map(|(seed, image)| {
+            let _permit = memory_gate.acquire(estimate_task_memory(seed, image));
             {
                 let mut codecs = codecs.lock().expect("codec progress mutex poisoned");
                 let codec = codecs
@@ -430,7 +452,7 @@ fn evaluate_seeds(
                     }
                 }
             }
-            let result = evaluate_one(seed, image, stage, references, tools);
+            let result = evaluate_one(seed, image, stage, references, variants_root, tools);
             if let Some(sink) = sink {
                 sink(&result);
             }
@@ -457,11 +479,149 @@ fn evaluate_seeds(
     Ok(measured)
 }
 
+struct MemoryGateState {
+    in_flight: usize,
+    reserved: u64,
+}
+
+/// Limits concurrent benchmark tasks by estimated peak memory and live OS availability.
+struct MemoryGate {
+    budget: u64,
+    headroom: u64,
+    available_memory: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+    state: Mutex<MemoryGateState>,
+    changed: Condvar,
+}
+
+struct MemoryPermit<'a> {
+    gate: &'a MemoryGate,
+    bytes: u64,
+}
+
+impl MemoryGate {
+    fn for_system() -> Self {
+        let total = system_total_memory_bytes().unwrap_or(FALLBACK_TOTAL_MEMORY);
+        Self::new(total, Box::new(system_available_memory_bytes))
+    }
+
+    fn new(total_bytes: u64, available_memory: Box<dyn Fn() -> Option<u64> + Send + Sync>) -> Self {
+        let budget = (total_bytes * 70 / 100)
+            .min(total_bytes.saturating_sub(2 * GIB))
+            .max(512 * MIB);
+        let headroom = (total_bytes * 15 / 100).clamp(GIB, 4 * GIB);
+        Self {
+            budget,
+            headroom,
+            available_memory,
+            state: Mutex::new(MemoryGateState {
+                in_flight: 0,
+                reserved: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: u64) -> MemoryPermit<'_> {
+        let mut state = self.state.lock().expect("memory gate mutex poisoned");
+        loop {
+            // Always allow at least one task so huge images or low-RAM machines never deadlock.
+            if state.in_flight == 0 {
+                state.in_flight = 1;
+                state.reserved = bytes;
+                return MemoryPermit { gate: self, bytes };
+            }
+            if state.reserved.saturating_add(bytes) <= self.budget {
+                let live_ok = (self.available_memory)()
+                    .is_none_or(|available| available >= bytes.saturating_add(self.headroom));
+                if live_ok {
+                    state.in_flight += 1;
+                    state.reserved = state.reserved.saturating_add(bytes);
+                    return MemoryPermit { gate: self, bytes };
+                }
+                let (next_state, _) = self
+                    .changed
+                    .wait_timeout(state, LIVE_MEMORY_POLL_INTERVAL)
+                    .expect("memory gate mutex poisoned");
+                state = next_state;
+            } else {
+                state = self
+                    .changed
+                    .wait(state)
+                    .expect("memory gate mutex poisoned");
+            }
+        }
+    }
+}
+
+impl Drop for MemoryPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().expect("memory gate mutex poisoned");
+        state.in_flight = state.in_flight.saturating_sub(1);
+        state.reserved = state.reserved.saturating_sub(self.bytes);
+        self.gate.changed.notify_all();
+    }
+}
+
+fn estimate_task_memory(seed: &EncoderSeed, image: &InputImage) -> u64 {
+    let pixels = u64::from(image.width).saturating_mul(u64::from(image.height));
+    if seed.settings.boolean("lossless_jpeg") == Some(true) {
+        128 * MIB + pixels.saturating_mul(32)
+    } else {
+        // Peak across encode, decode, and libjxl butteraugli/ssimulacra2 float pyramids.
+        256 * MIB + pixels.saturating_mul(240)
+    }
+}
+
+fn parse_meminfo_bytes(content: &str, key: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        Some(kib.saturating_mul(1024))
+    })
+}
+
+fn cgroup_v2_memory_limits() -> Option<(u64, Option<u64>)> {
+    let max_text = fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+    let max: u64 = max_text.trim().parse().ok()?;
+    let available = fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|current| max.saturating_sub(current));
+    Some((max, available))
+}
+
+fn system_total_memory_bytes() -> Option<u64> {
+    let host_total = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|content| parse_meminfo_bytes(&content, "MemTotal:"));
+    let cgroup_total = cgroup_v2_memory_limits().map(|(max, _)| max);
+    match (host_total, cgroup_total) {
+        (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
+        (Some(host), None) => Some(host),
+        (None, Some(cgroup)) => Some(cgroup),
+        (None, None) => None,
+    }
+}
+
+fn system_available_memory_bytes() -> Option<u64> {
+    let host_available = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|content| parse_meminfo_bytes(&content, "MemAvailable:"));
+    let cgroup_available = cgroup_v2_memory_limits().and_then(|(_, available)| available);
+    match (host_available, cgroup_available) {
+        (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
+        (Some(host), None) => Some(host),
+        (None, Some(cgroup)) => Some(cgroup),
+        (None, None) => None,
+    }
+}
+
 fn evaluate_one(
     seed: &EncoderSeed,
     image: &InputImage,
     stage: Stage,
     references: &HashMap<String, PathBuf>,
+    variants_root: &Path,
     tools: &ToolPaths,
 ) -> VariantMeasurement {
     let base = VariantMeasurement {
@@ -479,7 +639,7 @@ fn evaluate_one(
         butteraugli_pnorm: f64::NAN,
         error: None,
     };
-    match evaluate_one_inner(seed, image, stage, references, tools) {
+    match evaluate_one_inner(seed, image, stage, references, variants_root, tools) {
         Ok((encode_ms, output_size, metrics)) => VariantMeasurement {
             encode_ms,
             output_size,
@@ -500,14 +660,17 @@ fn evaluate_one_inner(
     image: &InputImage,
     _stage: Stage,
     references: &HashMap<String, PathBuf>,
+    variants_root: &Path,
     tools: &ToolPaths,
 ) -> Result<(u64, u64, crate::metrics::MetricValues)> {
     let variant_id = variant_id(seed, image);
-    let variant_dir = crate::pipeline::private_temp_dir()?.join(&variant_id);
+    let variant_dir = variants_root.join(&variant_id);
     fs::create_dir_all(&variant_dir)?;
     let result = (|| {
         let mode = encoder_input_mode(seed.codec, &image.path);
-        let intermediate = prepare_intermediate(&image.path, mode, &variant_dir)?;
+        let reference = references.get(&image.sha256).map(PathBuf::as_path);
+        let intermediate =
+            prepare_intermediate_with_reference(&image.path, reference, mode, &variant_dir)?;
         let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
         let extension = match seed.codec {
             CodecKind::Jxl => "jxl",
@@ -1135,5 +1298,105 @@ mod tests {
         });
         let up = step_quality_up(jxl).unwrap();
         assert!(quality_axis_value(up.codec, &up.settings.values).unwrap() < 1.0);
+    }
+
+    #[test]
+    fn parses_proc_meminfo_values_in_bytes() {
+        let sample = "MemTotal:       32864000 kB\nMemFree:         2000000 kB\nMemAvailable:   24576000 kB\n";
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemTotal:"),
+            Some(32_864_000 * 1024)
+        );
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemAvailable:"),
+            Some(24_576_000 * 1024)
+        );
+        assert_eq!(parse_meminfo_bytes(sample, "Missing:"), None);
+    }
+
+    #[test]
+    fn memory_gate_limits_concurrency_and_never_deadlocks_on_oversized_task() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 10 GiB total -> 7 GiB budget; 4 GiB tasks -> at most 1 in flight at a time.
+        let gate = Arc::new(MemoryGate::new(10 * GIB, Box::new(|| Some(10 * GIB))));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                scope.spawn(move || {
+                    let _permit = gate.acquire(4 * GIB);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Even a task larger than total RAM runs when nothing else is in flight.
+        let _oversized = gate.acquire(20 * GIB);
+    }
+
+    #[test]
+    fn memory_gate_throttles_when_live_available_memory_is_low() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        // 32 GiB total -> ~22.4 GiB budget, 4 GiB headroom.
+        // Live available starts at 3 GiB (< task 2 GiB + 4 GiB headroom), so only 1 task can run.
+        let live = Arc::new(AtomicU64::new(3 * GIB));
+        let live_reader = Arc::clone(&live);
+        let gate = Arc::new(MemoryGate::new(
+            32 * GIB,
+            Box::new(move || Some(live_reader.load(Ordering::SeqCst))),
+        ));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                scope.spawn(move || {
+                    let _permit = gate.acquire(2 * GIB);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn estimated_memory_scales_with_resolution_and_metric_usage() {
+        let image = InputImage {
+            path: PathBuf::new(),
+            relative_path: PathBuf::new(),
+            size_bytes: 1,
+            width: 6000,
+            height: 4000,
+            sha256: "a".into(),
+            stats: crate::input::VisualStats {
+                brightness: 0.0,
+                contrast: 0.0,
+                edge_density: 0.0,
+                colorfulness: 0.0,
+                entropy: 0.0,
+            },
+            chroma: None,
+            has_alpha: false,
+        };
+        let lossy = crate::codec::default_encoder_seeds()[0].clone();
+        let lossless = crate::codec::jpeg_xl_lossless_seed();
+        assert!(estimate_task_memory(&lossy, &image) > 5 * GIB);
+        assert!(estimate_task_memory(&lossless, &image) < estimate_task_memory(&lossy, &image));
     }
 }
