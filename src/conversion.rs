@@ -7,7 +7,7 @@ const CONVERSION_TEMPLATE: &str =
 const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}\n  {wide_msg}";
 const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
-use crate::input::{InputImage, UnsupportedFile, scan_collection_excluding};
+use crate::input::{InputImage, UnsupportedFile, scan_collection_with_progress, sha256_file};
 use crate::pipeline::{
     EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
     prepare_intermediate, source_has_orientation_transform,
@@ -124,7 +124,7 @@ pub fn convert_collection(
         bail!("input and output directories must not overlap");
     }
     let output_root = output_canonical.as_path();
-    let inventory = scan_collection_excluding(input_root, excluded_roots)?;
+    let inventory = scan_collection_with_progress(input_root, excluded_roots, progress)?;
     if inventory.images.is_empty() {
         bail!("no supported input images found");
     }
@@ -1704,15 +1704,6 @@ fn unexpected_files(output_root: &Path, expected: &[PathBuf]) -> Result<Vec<Path
         }
     }
     Ok(unexpected)
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::Digest;
-    let bytes = fs::read(path)?;
-    Ok(sha2::Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 pub fn write_report_files(report: &ConversionReport, directory: &Path) -> Result<()> {

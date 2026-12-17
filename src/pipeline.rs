@@ -99,16 +99,34 @@ pub fn prepare_intermediate(
     mode: EncoderInputMode,
     directory: &Path,
 ) -> Result<Option<PathBuf>> {
+    prepare_intermediate_with_reference(source, None, mode, directory)
+}
+
+pub fn prepare_intermediate_with_reference(
+    source: &Path,
+    reference: Option<&Path>,
+    mode: EncoderInputMode,
+    directory: &Path,
+) -> Result<Option<PathBuf>> {
     match mode {
         EncoderInputMode::Direct => Ok(None),
         EncoderInputMode::CanonicalPng => {
+            if let Some(reference) = reference {
+                return Ok(Some(reference.to_path_buf()));
+            }
             let output = directory.join("canonical.png");
             write_canonical_png(source, &output)?;
             Ok(Some(output))
         }
         EncoderInputMode::CanonicalPpm => {
             let png = directory.join("canonical.png");
-            write_canonical_png(source, &png)?;
+            if let Some(reference) = reference {
+                if fs::hard_link(reference, &png).is_err() {
+                    fs::copy(reference, &png)?;
+                }
+            } else {
+                write_canonical_png(source, &png)?;
+            }
             let output = directory.join("canonical.ppm");
             write_ppm_from_image(&png, &output)?;
             Ok(Some(output))
@@ -117,19 +135,19 @@ pub fn prepare_intermediate(
 }
 
 fn write_ppm_from_image(source: &Path, destination: &Path) -> Result<()> {
+    use std::io::Write;
     let image = image::open(source)?;
-    let bytes = if matches!(image.color(), image::ColorType::L8 | image::ColorType::L16) {
+    let mut writer = std::io::BufWriter::new(fs::File::create(destination)?);
+    if matches!(image.color(), image::ColorType::L8 | image::ColorType::L16) {
         let image = image.to_luma8();
-        let mut bytes = format!("P5\n{} {}\n255\n", image.width(), image.height()).into_bytes();
-        bytes.extend_from_slice(image.as_raw());
-        bytes
+        write!(writer, "P5\n{} {}\n255\n", image.width(), image.height())?;
+        writer.write_all(image.as_raw())?;
     } else {
         let image = image.to_rgb8();
-        let mut bytes = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
-        bytes.extend_from_slice(image.as_raw());
-        bytes
-    };
-    fs::write(destination, bytes)?;
+        write!(writer, "P6\n{} {}\n255\n", image.width(), image.height())?;
+        writer.write_all(image.as_raw())?;
+    }
+    writer.flush()?;
     Ok(())
 }
 
@@ -471,5 +489,42 @@ mod tests {
             encoder_input_mode(CodecKind::Avif, Path::new("image.avif")),
             EncoderInputMode::CanonicalPng
         );
+    }
+
+    #[test]
+    fn canonical_intermediate_reuses_existing_reference_png() {
+        let directory = tempfile::tempdir().unwrap();
+        let reference = directory.path().join("reference.png");
+        let file = std::fs::File::create(&reference).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
+        drop(writer);
+
+        let variant = directory.path().join("variant");
+        fs::create_dir_all(&variant).unwrap();
+        let missing_source = directory.path().join("missing.jpg");
+
+        let png_input = prepare_intermediate_with_reference(
+            &missing_source,
+            Some(&reference),
+            EncoderInputMode::CanonicalPng,
+            &variant,
+        )
+        .unwrap();
+        assert_eq!(png_input.as_deref(), Some(reference.as_path()));
+
+        let ppm_input = prepare_intermediate_with_reference(
+            &missing_source,
+            Some(&reference),
+            EncoderInputMode::CanonicalPpm,
+            &variant,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ppm_input.is_file());
+        assert!(ppm_input.with_extension("png").is_file());
     }
 }

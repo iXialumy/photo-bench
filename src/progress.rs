@@ -79,6 +79,20 @@ impl Progress {
         self.add(len, template, None)
     }
 
+    /// An indeterminate spinner shown in both levels; hidden without a terminal.
+    pub fn spinner(&self, message: impl Into<String>) -> Bar {
+        let Mode::Bars { multi, .. } = &self.mode else {
+            return Bar::hidden();
+        };
+        let skipped = Arc::new(AtomicU64::new(0));
+        let bar = ProgressBar::new_spinner()
+            .with_style(style("{spinner} {msg}  {elapsed}", &skipped))
+            .with_message(message.into());
+        let bar = multi.add(bar);
+        bar.enable_steady_tick(Duration::from_millis(120));
+        Bar { bar, skipped }
+    }
+
     /// A bar shown only at the detailed level, placed above `before`.
     pub fn detail_bar(&self, len: u64, template: &str, before: &ProgressBar) -> Bar {
         if self.is_detailed() {
