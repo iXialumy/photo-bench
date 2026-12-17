@@ -580,14 +580,50 @@ fn parse_meminfo_bytes(content: &str, key: &str) -> Option<u64> {
     })
 }
 
+fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+}
+
+fn cgroup_v2_limits_in_hierarchy(mount: &Path, relative_path: &str) -> Option<(u64, Option<u64>)> {
+    let mut current_dir = mount.to_path_buf();
+    let trimmed = relative_path.trim_start_matches('/');
+    if !trimmed.is_empty() {
+        current_dir.push(trimmed);
+    }
+    let mut min_max: Option<u64> = None;
+    let mut min_available: Option<u64> = None;
+    loop {
+        if let Ok(max_text) = fs::read_to_string(current_dir.join("memory.max"))
+            && let Ok(max) = max_text.trim().parse::<u64>()
+        {
+            min_max = Some(min_max.map_or(max, |prev| prev.min(max)));
+            if let Ok(cur_text) = fs::read_to_string(current_dir.join("memory.current"))
+                && let Ok(cur) = cur_text.trim().parse::<u64>()
+            {
+                let avail = max.saturating_sub(cur);
+                min_available = Some(min_available.map_or(avail, |prev| prev.min(avail)));
+            }
+        }
+        if current_dir == mount {
+            break;
+        }
+        if !current_dir.pop() || !current_dir.starts_with(mount) {
+            break;
+        }
+    }
+    min_max.map(|max| (max, min_available))
+}
+
 fn cgroup_v2_memory_limits() -> Option<(u64, Option<u64>)> {
-    let max_text = fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
-    let max: u64 = max_text.trim().parse().ok()?;
-    let available = fs::read_to_string("/sys/fs/cgroup/memory.current")
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .map(|current| max.saturating_sub(current));
-    Some((max, available))
+    let proc_cgroup = fs::read_to_string("/proc/self/cgroup").ok();
+    let rel = proc_cgroup
+        .as_deref()
+        .and_then(parse_cgroup_v2_path)
+        .unwrap_or("/");
+    cgroup_v2_limits_in_hierarchy(Path::new("/sys/fs/cgroup"), rel)
 }
 
 fn system_total_memory_bytes() -> Option<u64> {
@@ -1312,6 +1348,32 @@ mod tests {
             Some(24_576_000 * 1024)
         );
         assert_eq!(parse_meminfo_bytes(sample, "Missing:"), None);
+    }
+
+    #[test]
+    fn cgroup_v2_walks_nested_hierarchy_for_tightest_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("user.slice").join("session.scope");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        fs::write(
+            root.path().join("user.slice").join("memory.max"),
+            format!("{}\n", 16 * GIB),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("user.slice").join("memory.current"),
+            format!("{}\n", 6 * GIB),
+        )
+        .unwrap();
+        fs::write(nested.join("memory.max"), format!("{}\n", 12 * GIB)).unwrap();
+        fs::write(nested.join("memory.current"), format!("{}\n", 4 * GIB)).unwrap();
+
+        let rel = parse_cgroup_v2_path("0::/user.slice/session.scope\n").unwrap();
+        assert_eq!(
+            cgroup_v2_limits_in_hierarchy(root.path(), rel),
+            Some((12 * GIB, Some(8 * GIB)))
+        );
     }
 
     #[test]
