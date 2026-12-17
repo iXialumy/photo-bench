@@ -6,7 +6,8 @@ use photo_bench::conversion::{ConversionOptions, convert_collection, write_repor
 use photo_bench::db::BenchmarkDatabase;
 use photo_bench::input::{scan_collection, scan_collection_excluding};
 use photo_bench::pipeline::ToolPaths;
-use photo_bench::profile::QualityProfile;
+use photo_bench::profile::{QualityProfile, validate_profile_name};
+use photo_bench::profile_editor::{ProfilePickOutcome, edit_profile, pick_profile};
 use photo_bench::progress::{Progress, ProgressLevel};
 use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
 use std::fs;
@@ -105,7 +106,7 @@ enum Commands {
         #[arg(long)]
         remove_gps: bool,
     },
-    /// Inspect quality profiles
+    /// Inspect, edit, or delete quality profiles
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
@@ -138,6 +139,16 @@ enum ProfileAction {
     List,
     /// Print the default quality profile
     Default,
+    /// Create or edit a quality profile interactively
+    Edit {
+        /// Profile name (omit to pick interactively)
+        name: Option<String>,
+    },
+    /// Delete a saved quality profile
+    Delete {
+        /// Profile name to delete
+        name: String,
+    },
 }
 
 fn main() {
@@ -291,8 +302,99 @@ fn run_profile(paths: &AppPaths, action: ProfileAction) -> Result<()> {
             }
         }
         ProfileAction::Default => print!("{}", QualityProfile::default_text()),
+        ProfileAction::Edit { name } => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                bail!("`photo-bench profile edit` requires an interactive terminal (TTY)");
+            }
+            let (target, create_only) = match name {
+                Some(name) => {
+                    validate_profile_name(&name)?;
+                    (name, false)
+                }
+                None => {
+                    let profiles = QualityProfile::list_profile_names(&paths.profiles_dir)?;
+                    let default_name = AppConfig::load(paths)?.general.default_profile;
+                    match map_tui_result(
+                        pick_profile(&profiles, &default_name, false),
+                        "profile selection cancelled",
+                    )? {
+                        ProfilePickOutcome::Edit(selected) | ProfilePickOutcome::Use(selected) => {
+                            (selected, false)
+                        }
+                        ProfilePickOutcome::Create(selected) => (selected, true),
+                        ProfilePickOutcome::Cancel => return Ok(()),
+                    }
+                }
+            };
+            let (initial, target_path) = load_or_init_profile(paths, &target, create_only)?;
+            let outcome = map_tui_result(
+                edit_profile(initial, &paths.profiles_dir, target_path),
+                "profile editor cancelled",
+            )?;
+            if let Some(saved_path) = outcome.saved_path {
+                println!("saved profile: {}", saved_path.display());
+            }
+        }
+        ProfileAction::Delete { name } => {
+            validate_profile_name(&name)?;
+            let config = AppConfig::load(paths)?;
+            let target_path = paths.profiles_dir.join(format!("{name}.kdl"));
+            if (config.general.default_profile == name && name != "default")
+                || Path::new(&config.general.default_profile) == target_path
+            {
+                bail!(
+                    "cannot delete `{name}` because it is configured as `default_profile` in {}",
+                    paths.config_file.display()
+                );
+            }
+            let deleted = QualityProfile::delete_profile(&paths.profiles_dir, &name)?;
+            println!("deleted profile: {}", deleted.display());
+        }
     }
     Ok(())
+}
+
+fn load_or_init_profile(
+    paths: &AppPaths,
+    name: &str,
+    create_only: bool,
+) -> Result<(QualityProfile, Option<PathBuf>)> {
+    if create_only {
+        validate_profile_name(name)?;
+        return Ok((QualityProfile::default_named(name), None));
+    }
+
+    let existing_path = if !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && paths.profiles_dir.join(format!("{name}.kdl")).is_file()
+    {
+        Some(paths.profiles_dir.join(format!("{name}.kdl")))
+    } else if (name.contains('/') || name.contains('\\') || name.ends_with(".kdl"))
+        && Path::new(name).is_file()
+    {
+        Some(PathBuf::from(name))
+    } else {
+        None
+    };
+
+    if let Some(path) = existing_path {
+        let mut profile = QualityProfile::load(&path)?;
+        if validate_profile_name(name).is_ok() {
+            profile.name = name.to_string();
+        }
+        Ok((profile, Some(path)))
+    } else {
+        validate_profile_name(name)?;
+        Ok((QualityProfile::default_named(name), None))
+    }
+}
+
+fn map_tui_result<T>(result: io::Result<T>, cancel_message: &str) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => bail!("{cancel_message}"),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn run_scan(input: &Path) -> Result<()> {
@@ -307,10 +409,13 @@ fn run_scan(input: &Path) -> Result<()> {
 }
 
 fn load_profile(paths: &AppPaths, profile_name: &str) -> Result<QualityProfile> {
-    let profile_path = if Path::new(profile_name).is_file() {
+    let saved_path = paths.profiles_dir.join(format!("{profile_name}.kdl"));
+    let profile_path = if saved_path.is_file() {
+        saved_path
+    } else if Path::new(profile_name).is_file() {
         PathBuf::from(profile_name)
     } else {
-        paths.profiles_dir.join(format!("{profile_name}.kdl"))
+        saved_path
     };
     if profile_path.is_file() {
         QualityProfile::load(&profile_path)
@@ -851,9 +956,20 @@ fn guided_workflow(
         bail!("input and output directories must not overlap");
     }
     run_scan(&input)?;
+    let config = AppConfig::load(paths)?;
     if codecs.is_empty() {
-        codecs = AppConfig::load(paths)?.codecs.allowlist;
+        codecs = config.codecs.allowlist;
     }
+    let selected_profile = if let Some(explicit) = profile {
+        Some(explicit.to_string())
+    } else if !auto {
+        Some(choose_profile_interactively(
+            paths,
+            &config.general.default_profile,
+        )?)
+    } else {
+        None
+    };
     if !auto {
         print!("acceptable codecs [{}]: ", codecs.join(","));
         io::stdout().flush()?;
@@ -869,7 +985,14 @@ fn guided_workflow(
     }
     let workdir = benchmark_workdir_for_output(&output);
     println!("benchmark workdir: {}", workdir.display());
-    let outcome = execute_benchmark(paths, &input, &workdir, profile, codecs, progress)?;
+    let outcome = execute_benchmark(
+        paths,
+        &input,
+        &workdir,
+        selected_profile.as_deref(),
+        codecs,
+        progress,
+    )?;
     print_benchmark_outcome(&outcome);
     let Some(automatic_winner) = outcome.winner.clone() else {
         bail!("no codec configuration passed validation");
@@ -890,13 +1013,63 @@ fn guided_workflow(
         &input,
         &output,
         &winner,
-        profile,
+        selected_profile.as_deref(),
         copy_unsupported,
         strict_metadata,
         remove_gps,
         &workdir.canonicalize().ok().into_iter().collect::<Vec<_>>(),
         progress,
     )
+}
+
+fn choose_profile_interactively(paths: &AppPaths, default_name: &str) -> Result<String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(default_name.to_string());
+    }
+    let mut profiles = QualityProfile::list_profile_names(&paths.profiles_dir)?;
+    if !profiles.iter().any(|name| name == "default") {
+        profiles.insert(0, "default".to_string());
+    }
+    let pick = map_tui_result(
+        pick_profile(&profiles, default_name, true),
+        "profile selection cancelled",
+    )?;
+    let is_create = matches!(pick, ProfilePickOutcome::Create(_));
+    match pick {
+        ProfilePickOutcome::Use(name) => Ok(resolve_picked_profile(paths, &name)),
+        ProfilePickOutcome::Edit(name) | ProfilePickOutcome::Create(name) => {
+            let (initial, target_path) = load_or_init_profile(paths, &name, is_create)?;
+            let outcome = map_tui_result(
+                edit_profile(initial, &paths.profiles_dir, target_path),
+                "profile editor cancelled",
+            )?;
+            if let Some(saved_path) = outcome.saved_path {
+                return Ok(saved_path.to_string_lossy().into_owned());
+            }
+            if !is_create {
+                return Ok(resolve_picked_profile(paths, &name));
+            }
+            let final_name = outcome.profile.name;
+            let file_exists = paths
+                .profiles_dir
+                .join(format!("{final_name}.kdl"))
+                .is_file();
+            if !file_exists && final_name != "default" {
+                bail!("new quality profile `{final_name}` was not saved");
+            }
+            Ok(resolve_picked_profile(paths, &final_name))
+        }
+        ProfilePickOutcome::Cancel => bail!("profile selection cancelled"),
+    }
+}
+
+fn resolve_picked_profile(paths: &AppPaths, name: &str) -> String {
+    let saved = paths.profiles_dir.join(format!("{name}.kdl"));
+    if saved.is_file() {
+        saved.to_string_lossy().into_owned()
+    } else {
+        name.to_string()
+    }
 }
 
 fn choose_interactively(
