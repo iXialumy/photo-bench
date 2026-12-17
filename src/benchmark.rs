@@ -564,12 +564,14 @@ impl MemoryGate {
                 state.reserved = bytes;
                 return MemoryPermit { gate: self, bytes };
             }
-            if state.reserved.saturating_add(bytes) <= self.budget {
-                let live_ok = (self.available_memory)()
-                    .is_none_or(|available| available >= bytes.saturating_add(self.headroom));
+            let next_reserved = state.reserved.saturating_add(bytes);
+            if next_reserved <= self.budget {
+                let live_ok = (self.available_memory)().is_none_or(|available| {
+                    available >= next_reserved.saturating_add(self.headroom)
+                });
                 if live_ok {
                     state.in_flight += 1;
-                    state.reserved = state.reserved.saturating_add(bytes);
+                    state.reserved = next_reserved;
                     return MemoryPermit { gate: self, bytes };
                 }
                 let (next_state, _) = self
@@ -1469,6 +1471,34 @@ mod tests {
             }
         });
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn memory_gate_does_not_double_book_available_memory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 32 GiB total -> 22.4 GiB budget, 4 GiB headroom.
+        // Static live available = 10 GiB (simulating tasks not yet allocated at startup).
+        // With 3 GiB tasks, at most 2 fit (2 * 3 GiB + 4 GiB headroom = 10 GiB), not 4.
+        let gate = Arc::new(MemoryGate::new(32 * GIB, Box::new(|| Some(10 * GIB))));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                scope.spawn(move || {
+                    let _permit = gate.acquire(3 * GIB);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(max_active.load(Ordering::SeqCst) <= 2);
     }
 
     #[test]
