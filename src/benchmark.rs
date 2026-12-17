@@ -623,6 +623,17 @@ fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+fn parse_cgroup_memory_stat_bytes(content: &str, key: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next()? == key {
+            parts.next()?.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
 fn cgroup_v2_limits_in_hierarchy(mount: &Path, relative_path: &str) -> Option<(u64, Option<u64>)> {
     let mut current_dir = mount.to_path_buf();
     let trimmed = relative_path.trim_start_matches('/');
@@ -639,7 +650,11 @@ fn cgroup_v2_limits_in_hierarchy(mount: &Path, relative_path: &str) -> Option<(u
             if let Ok(cur_text) = fs::read_to_string(current_dir.join("memory.current"))
                 && let Ok(cur) = cur_text.trim().parse::<u64>()
             {
-                let avail = max.saturating_sub(cur);
+                let reclaimable = fs::read_to_string(current_dir.join("memory.stat"))
+                    .ok()
+                    .and_then(|stat| parse_cgroup_memory_stat_bytes(&stat, "inactive_file"))
+                    .unwrap_or(0);
+                let avail = max.saturating_sub(cur.saturating_sub(reclaimable));
                 min_available = Some(min_available.map_or(avail, |prev| prev.min(avail)));
             }
         }
@@ -1403,7 +1418,12 @@ mod tests {
         )
         .unwrap();
         fs::write(nested.join("memory.max"), format!("{}\n", 12 * GIB)).unwrap();
-        fs::write(nested.join("memory.current"), format!("{}\n", 4 * GIB)).unwrap();
+        fs::write(nested.join("memory.current"), format!("{}\n", 10 * GIB)).unwrap();
+        fs::write(
+            nested.join("memory.stat"),
+            format!("anon {}\ninactive_file {}\n", 4 * GIB, 6 * GIB),
+        )
+        .unwrap();
 
         let rel = parse_cgroup_v2_path("0::/user.slice/session.scope\n").unwrap();
         assert_eq!(
