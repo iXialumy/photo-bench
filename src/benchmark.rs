@@ -146,10 +146,8 @@ pub fn run_benchmark(
         total: &total,
     };
     let memory_gate = MemoryGate::for_system();
-    let variants_root = workdir_canonical
-        .join(".photo-bench-private")
-        .join("variants");
-    let _ = fs::remove_dir_all(&variants_root);
+    let variants_guard = RunScratchDir::new(&workdir_canonical)?;
+    let variants_root = variants_guard.path();
     let screening_started = Instant::now();
     let mut measurements = evaluate_seeds(
         &seeds,
@@ -157,7 +155,7 @@ pub fn run_benchmark(
         Stage::Screening,
         "screening",
         &references,
-        &variants_root,
+        variants_root,
         tools,
         cached,
         sink,
@@ -176,7 +174,7 @@ pub fn run_benchmark(
             Stage::Screening,
             "screening · refine 1",
             &references,
-            &variants_root,
+            variants_root,
             tools,
             cached,
             sink,
@@ -221,7 +219,7 @@ pub fn run_benchmark(
             Stage::Validation,
             "validation",
             &references,
-            &variants_root,
+            variants_root,
             tools,
             cached,
             sink,
@@ -251,7 +249,7 @@ pub fn run_benchmark(
             Stage::Validation,
             &format!("validation · refine {validation_pass}"),
             &references,
-            &variants_root,
+            variants_root,
             tools,
             cached,
             sink,
@@ -265,7 +263,7 @@ pub fn run_benchmark(
             break;
         }
     }
-    let _ = fs::remove_dir_all(&variants_root);
+    drop(variants_guard);
     total.finish_and_clear();
     progress.log(format!(
         "✓ validation  {} encodes{}  {}",
@@ -477,6 +475,34 @@ fn evaluate_seeds(
         .collect();
     measured.extend(reused);
     Ok(measured)
+}
+
+struct RunScratchDir(PathBuf);
+
+impl RunScratchDir {
+    fn new(workdir: &Path) -> Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = workdir
+            .join(".photo-bench-private")
+            .join(format!("variants-{}-{nanos}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 struct MemoryGateState {
