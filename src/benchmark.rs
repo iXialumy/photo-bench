@@ -495,15 +495,44 @@ impl RunScratchDir {
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
         let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = workdir
-            .join(".photo-bench-private")
-            .join(format!("variants-{}-{nanos}-{seq}", std::process::id()));
+        let private_root = workdir.join(".photo-bench-private");
+        prune_stale_scratch_dirs(&private_root, |pid| {
+            Path::new(&format!("/proc/{pid}")).exists()
+        });
+        let path = private_root.join(format!("variants-{}-{nanos}-{seq}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self(path))
     }
 
     fn path(&self) -> &Path {
         &self.0
+    }
+}
+
+fn prune_stale_scratch_dirs(private_root: &Path, is_pid_alive: impl Fn(u32) -> bool) {
+    if !Path::new("/proc").is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(private_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("variants-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if !is_pid_alive(pid) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -1578,5 +1607,22 @@ mod tests {
         };
         let error = prepare_references(&[image], &[], &workdir, &Progress::off()).unwrap_err();
         assert!(error.to_string().contains("changed since scan"));
+    }
+
+    #[test]
+    fn prune_stale_scratch_dirs_reclaims_dead_pids_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let private_root = directory.path().join(".photo-bench-private");
+        let dead = private_root.join("variants-999999-1-0");
+        let live = private_root.join("variants-42-2-0");
+        fs::create_dir_all(&dead).unwrap();
+        fs::create_dir_all(&live).unwrap();
+
+        prune_stale_scratch_dirs(&private_root, |pid| pid == 42);
+
+        if Path::new("/proc").is_dir() {
+            assert!(!dead.exists());
+            assert!(live.exists());
+        }
     }
 }
