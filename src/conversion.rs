@@ -261,6 +261,15 @@ pub fn convert_collection(
     for image in &inventory.images {
         let mut image = image.clone();
         if image.sha256.is_empty() {
+            let current_size = fs::metadata(&image.path)
+                .with_context(|| format!("inspecting source image {}", image.path.display()))?
+                .len();
+            if current_size != image.size_bytes {
+                bail!(
+                    "source image {} changed since scan; re-run conversion",
+                    image.path.display()
+                );
+            }
             image.sha256 = hash_file(&image.path)
                 .with_context(|| format!("hashing source image {}", image.path.display()))?;
         }
