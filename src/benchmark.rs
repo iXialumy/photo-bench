@@ -134,7 +134,7 @@ pub fn run_benchmark(
         exhaustive,
         references,
     } = select_and_prepare_references(
-        &mut inventory.images,
+        &inventory.images,
         config.benchmark.exhaustive_threshold,
         config.benchmark.sampled_total,
         config.benchmark.screening_images,
@@ -301,7 +301,7 @@ struct PreparedSamples {
 }
 
 fn select_and_prepare_references(
-    candidates: &mut Vec<InputImage>,
+    candidates: &[InputImage],
     exhaustive_threshold: usize,
     sampled_total: usize,
     screening_images: usize,
@@ -309,18 +309,18 @@ fn select_and_prepare_references(
     workdir: &Path,
     progress: &Progress,
 ) -> Result<PreparedSamples> {
-    let initial_len = candidates.len();
+    let mut pool = candidates.to_vec();
     let mut references = HashMap::new();
     loop {
         let (screening, validation, exhaustive) = select_benchmark_images(
-            candidates,
+            &pool,
             exhaustive_threshold,
             sampled_total,
             screening_images,
             validation_images,
         );
         if screening.is_empty() {
-            if candidates.len() < initial_len {
+            if pool.len() < candidates.len() {
                 bail!("no decodable input images available for benchmarking");
             }
             bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
@@ -335,7 +335,7 @@ fn select_and_prepare_references(
                 references,
             });
         }
-        candidates.retain(|image| !undecodable_paths.contains(&image.path));
+        pool.retain(|image| !undecodable_paths.contains(&image.path));
     }
 }
 
@@ -1787,7 +1787,7 @@ mod tests {
         }
         fs::write(directory.path().join("damaged.png"), damaged_bytes).unwrap();
 
-        let mut inventory = crate::input::scan_collection(directory.path()).unwrap();
+        let inventory = crate::input::scan_collection(directory.path()).unwrap();
         assert_eq!(inventory.images.len(), 4);
 
         let PreparedSamples {
@@ -1796,7 +1796,7 @@ mod tests {
             exhaustive,
             references,
         } = select_and_prepare_references(
-            &mut inventory.images,
+            &inventory.images,
             1,
             2,
             1,
@@ -1811,12 +1811,6 @@ mod tests {
         assert_ne!(screening[0].sha256, validation[0].sha256);
         assert!(references.contains_key(&screening[0].sha256));
         assert!(references.contains_key(&validation[0].sha256));
-        assert!(
-            inventory
-                .images
-                .iter()
-                .all(|img| img.relative_path != Path::new("damaged.png"))
-        );
     }
 
     #[test]
