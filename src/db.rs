@@ -1,5 +1,5 @@
 use crate::benchmark::{Stage, VariantMeasurement};
-use crate::codec::{CodecKind, FidelityClass};
+use crate::codec::{CodecKind, CodecRegistry, FidelityClass};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -121,6 +121,7 @@ impl BenchmarkDatabase {
         input_root: &Path,
         workdir: &Path,
         tool_versions_json: &str,
+        codecs: &CodecRegistry,
     ) -> Result<Vec<VariantMeasurement>> {
         let mut statement = self.connection.prepare(
             "SELECT m.image_sha256, m.image_path, m.stage, m.codec, m.fidelity, m.settings_json,
@@ -176,6 +177,7 @@ impl BenchmarkDatabase {
                 tool_versions_json,
                 codec_kind,
                 &image_path,
+                codecs,
             ) {
                 continue;
             }
@@ -223,6 +225,7 @@ fn tool_versions_compatible(
     current_json: &str,
     codec: CodecKind,
     image_path: &Path,
+    codecs: &CodecRegistry,
 ) -> bool {
     let Ok(stored) = serde_json::from_str::<BTreeMap<String, String>>(stored_json) else {
         return false;
@@ -230,13 +233,15 @@ fn tool_versions_compatible(
     let Ok(current) = serde_json::from_str::<BTreeMap<String, String>>(current_json) else {
         return false;
     };
-    let (encoder, decoder) = match codec {
-        CodecKind::Jxl => ("cjxl", "djxl"),
-        CodecKind::Avif => ("avifenc", "avifdec"),
-        CodecKind::WebP => ("cwebp", "dwebp"),
-        CodecKind::MozJpeg => ("cjpeg", "djpeg"),
+    let Ok(adapter) = codecs.get(codec) else {
+        return false;
     };
-    let mut relevant = vec!["ssimulacra2", "butteraugli_main", encoder, decoder];
+    let mut relevant = vec![
+        "ssimulacra2",
+        "butteraugli_main",
+        adapter.encoder_tool(),
+        adapter.decoder_tool(),
+    ];
     if image_path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -302,18 +307,21 @@ mod tests {
             "dwebp": "d"
         })
         .to_string();
+        let codecs = CodecRegistry::builtin();
         assert!(tool_versions_compatible(
             &stored,
             &current,
             CodecKind::WebP,
-            Path::new("photo.jpg")
+            Path::new("photo.jpg"),
+            &codecs,
         ));
         let changed = current.replace("\"d\"", "\"changed\"");
         assert!(!tool_versions_compatible(
             &stored,
             &changed,
             CodecKind::WebP,
-            Path::new("photo.jpg")
+            Path::new("photo.jpg"),
+            &codecs,
         ));
     }
 }

@@ -6,18 +6,15 @@ const CONVERSION_TEMPLATE: &str =
     "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}";
 const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}\n  {wide_msg}";
 const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
-use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
+use crate::codec::{CodecKind, CodecRegistry, EncoderInputMode, EncoderSeed, EncoderSettings};
+use crate::config::private_temp_dir;
 use crate::input::{
     InputImage, UnsupportedFile, hash_file, scan_collection_with_progress, sha256_file,
 };
-use crate::pipeline::{
-    EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
-    prepare_intermediate, source_has_orientation_transform,
-};
 use crate::profile::QualityProfile;
+use crate::tools::ToolPaths;
 use anyhow::{Context, Result, bail};
 use image::ImageDecoder;
-use moxcms::{ColorProfile, DataColorSpace, ToneReprCurve, Xyzd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -105,6 +102,7 @@ pub fn convert_collection(
     output_root: &Path,
     winner: &AggregateEvaluation,
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
     options: ConversionOptions,
     encoder_version: &str,
@@ -130,36 +128,8 @@ pub fn convert_collection(
     if inventory.images.is_empty() {
         bail!("no supported input images found");
     }
-    if winner.codec == crate::codec::CodecKind::MozJpeg
-        && inventory.images.iter().any(|image| image.has_alpha)
-    {
-        bail!("MozJPEG cannot preserve alpha transparency in this input collection");
-    }
-    if winner.codec == crate::codec::CodecKind::WebP
-        && inventory
-            .images
-            .iter()
-            .any(|image| image.width > 16_383 || image.height > 16_383)
-    {
-        bail!("WebP cannot encode images larger than 16383 pixels in either dimension");
-    }
-    if winner
-        .settings
-        .get("lossless_jpeg")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-        && inventory.images.iter().any(|image| {
-            !image
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
-                })
-        })
-    {
-        bail!("lossless JPEG XL transcoding requires a JPEG-only input collection");
-    }
+    let adapter = codecs.get(winner.codec)?;
+    adapter.check_collection_eligibility(&winner.settings, &inventory.images)?;
     let unmatched_sidecars = unmatched_sidecars(&inventory.images, &inventory.sidecars);
     let unsupported_outputs: Vec<_> = inventory
         .unsupported
@@ -167,11 +137,8 @@ pub fn convert_collection(
         .chain(unmatched_sidecars.iter())
         .cloned()
         .collect();
-    check_output_collisions(
-        output_root,
-        &inventory.images,
-        codec_extension(winner.codec),
-    )?;
+    let extension = adapter.extension();
+    check_output_collisions(output_root, &inventory.images, extension)?;
     check_sidecar_reassociation_collisions(&inventory.images, &inventory.sidecars)?;
     let seed = EncoderSeed {
         codec: winner.codec,
@@ -181,13 +148,9 @@ pub fn convert_collection(
         },
         approximation: false,
     };
-    crate::codec::validate_settings(seed.codec, &seed.settings)?;
+    codecs.validate_settings(seed.codec, &seed.settings)?;
     if options.copy_unsupported {
-        check_unsupported_copy_collisions(
-            &inventory.images,
-            &unsupported_outputs,
-            codec_extension(seed.codec),
-        )?;
+        check_unsupported_copy_collisions(&inventory.images, &unsupported_outputs, extension)?;
         check_reserved_output_collisions(&unsupported_outputs)?;
     }
     let mut files = Vec::new();
@@ -212,7 +175,7 @@ pub fn convert_collection(
         &inventory.sidecars,
         &unsupported_outputs,
         options.copy_unsupported,
-        codec_extension(seed.codec),
+        extension,
         stored_state.as_ref(),
     )?;
     let matches_current = stored_state.as_ref().is_some_and(|state| {
@@ -308,7 +271,9 @@ pub fn convert_collection(
             && file_matches_hash(&entry.output, &entry.output_sha256, None).unwrap_or(false)
         {
             is_resumed = true;
-            resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
+            resume_conversion(
+                image, input_root, &entry, seed.codec, codecs, tools, options,
+            )?
         } else {
             let key = key.clone();
             let mut record = |conversion: &FileConversion, output_sha256: &str| {
@@ -351,6 +316,7 @@ pub fn convert_collection(
                 output_root,
                 &seed,
                 profile,
+                codecs,
                 tools,
                 options,
                 &mut record,
@@ -408,8 +374,7 @@ pub fn convert_collection(
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            let staging = crate::pipeline::private_temp_dir()?
-                .join(format!("sidecar-{index}-{sidecar_name}"));
+            let staging = private_temp_dir()?.join(format!("sidecar-{index}-{sidecar_name}"));
             if options.remove_gps {
                 copy_redacted_file(&sidecar.path, &staging, tools)?;
                 copy_file_times(&sidecar.path, &staging)?;
@@ -441,7 +406,7 @@ pub fn convert_collection(
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .unwrap_or("bin");
-            let staging = crate::pipeline::private_temp_dir()?.join(format!(
+            let staging = private_temp_dir()?.join(format!(
                 "unsupported-{}.{extension}",
                 copied_unsupported.len()
             ));
@@ -678,20 +643,23 @@ fn resume_conversion(
     input_root: &Path,
     entry: &ConversionStateEntry,
     codec: CodecKind,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
     options: ConversionOptions,
 ) -> Result<FileConversion> {
+    let adapter = codecs.get(codec)?;
     let output_size = fs::metadata(&entry.output)?.len();
     let reduction_percent = 100.0 * (1.0 - output_size as f64 / image.size_bytes.max(1) as f64);
-    let verification = verify_output(image, &entry.output, codec, tools)?;
-    let direct_input = (encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
-        && codec != CodecKind::Avif)
+    let verification = verify_output(image, &entry.output, codec, codecs, tools)?;
+    let direct_input = (adapter.input_mode(&image.path) == EncoderInputMode::Direct
+        && adapter.direct_input_preserves_orientation_metadata())
         || entry.action == "copied-original";
     let metadata_warnings = metadata_warnings(
         &image.path,
         &entry.output,
         direct_input,
         codec,
+        codecs,
         tools,
         options.remove_gps,
     )?;
@@ -723,30 +691,32 @@ fn convert_one(
     output_root: &Path,
     seed: &EncoderSeed,
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
     options: ConversionOptions,
     before_publish: &mut dyn FnMut(&FileConversion, &str) -> Result<()>,
 ) -> Result<FileConversion> {
-    let extension = codec_extension(seed.codec);
+    let adapter = codecs.get(seed.codec)?;
+    let extension = adapter.extension();
     let mut relative = image.relative_path.clone();
     relative.set_extension(extension);
     let final_output = output_root.join(&relative);
-    let workdir =
-        crate::pipeline::private_temp_dir()?.join(format!("conversion-{}", &image.sha256[..12]));
+    let workdir = private_temp_dir()?.join(format!("conversion-{}", &image.sha256[..12]));
     let _ = fs::remove_dir_all(&workdir);
     fs::create_dir_all(&workdir)?;
     let _cleanup = RemoveDirOnDrop(workdir.clone());
-    let mode = encoder_input_mode(seed.codec, &image.path);
-    let intermediate = prepare_intermediate(&image.path, mode, &workdir)?;
-    let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
     let encoded = workdir.join(format!("encoded.{extension}"));
-    let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
+    let (elapsed, mode) =
+        codecs.encode_from_source(seed, &image.path, None, &workdir, &encoded, tools)?;
+    let encode_ms = elapsed.as_millis() as u64;
     let converted_staged = workdir.join(format!("staged-converted.{extension}"));
     fs::copy(&encoded, &converted_staged)?;
+    let direct_metadata_input =
+        mode == EncoderInputMode::Direct && adapter.direct_input_preserves_orientation_metadata();
     let conversion_copy_warnings = copy_metadata(
         &image.path,
         &converted_staged,
-        mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif,
+        direct_metadata_input,
         tools,
         options.remove_gps,
     )?;
@@ -797,15 +767,16 @@ fn convert_one(
         action = "converted";
         output_size = converted_size;
     }
-    let verification = verify_output(image, &staged_output, seed.codec, tools)?;
+    let verification = verify_output(image, &staged_output, seed.codec, codecs, tools)?;
     let mut metadata_warnings = if use_original {
         Vec::new()
     } else {
         metadata_warnings(
             &image.path,
             &staged_output,
-            mode == EncoderInputMode::Direct && seed.codec != CodecKind::Avif,
+            direct_metadata_input,
             seed.codec,
+            codecs,
             tools,
             options.remove_gps,
         )?
@@ -963,6 +934,7 @@ fn metadata_warnings(
     output: &Path,
     direct_input: bool,
     codec: CodecKind,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
     remove_gps: bool,
 ) -> Result<Vec<String>> {
@@ -994,31 +966,14 @@ fn metadata_warnings(
             warnings.push(format!("missing EXIF {tag}"));
         }
     }
-    if codec == CodecKind::Jxl {
-        if source_tags.contains_key("ProfileDescription")
-            && !jxl_color_profile_equivalent(
-                source,
-                output,
-                source_tags.get("ProfileDescription"),
-                tools,
-            )
-        {
-            warnings.push("missing or changed color profile".to_string());
-        }
-    } else {
-        if let (Some(source_profile), Some(output_profile)) = (
-            source_tags.get("ProfileDescription"),
-            output_tags.get("ProfileDescription"),
-        ) && source_profile != output_profile
-        {
-            warnings.push("color profile changed".to_string());
-        }
-        if source_tags.contains_key("ProfileDescription")
-            && !output_tags.contains_key("ProfileDescription")
-        {
-            warnings.push("missing ProfileDescription".to_string());
-        }
-    }
+    let adapter = codecs.get(codec)?;
+    warnings.extend(adapter.verify_color_profile(
+        source,
+        output,
+        &source_tags,
+        &output_tags,
+        tools,
+    ));
     if direct_input {
         match (
             source_tags.get("Orientation"),
@@ -1037,104 +992,6 @@ fn metadata_warnings(
         warnings.push("canonical output is not tagged as normal orientation".to_string());
     }
     Ok(warnings)
-}
-
-fn image_icc_profile(path: &Path) -> Option<Vec<u8>> {
-    let mut decoder = image::ImageReader::open(path).ok()?.into_decoder().ok()?;
-    decoder.icc_profile().ok()?
-}
-
-fn tone_curve_equivalent(left: &ToneReprCurve, right: &ToneReprCurve) -> bool {
-    let Ok(left) = left.make_linear_evaluator() else {
-        return false;
-    };
-    let Ok(right) = right.make_linear_evaluator() else {
-        return false;
-    };
-    [0.1, 0.25, 0.5, 0.75, 0.9]
-        .into_iter()
-        .all(|value| (left.evaluate_value(value) - right.evaluate_value(value)).abs() <= 0.02)
-}
-
-fn xyz_equivalent(left: Xyzd, right: Xyzd) -> bool {
-    (left.x - right.x).abs() <= 0.002
-        && (left.y - right.y).abs() <= 0.002
-        && (left.z - right.z).abs() <= 0.002
-}
-
-fn icc_profiles_equivalent(left: &[u8], right: &[u8]) -> bool {
-    let Ok(left) = ColorProfile::new_from_slice(left) else {
-        return false;
-    };
-    let Ok(right) = ColorProfile::new_from_slice(right) else {
-        return false;
-    };
-    if left.color_space != right.color_space {
-        return false;
-    }
-    match left.color_space {
-        DataColorSpace::Rgb => {
-            xyz_equivalent(left.red_colorant, right.red_colorant)
-                && xyz_equivalent(left.green_colorant, right.green_colorant)
-                && xyz_equivalent(left.blue_colorant, right.blue_colorant)
-                && match (
-                    (&left.red_trc, &right.red_trc),
-                    (&left.green_trc, &right.green_trc),
-                    (&left.blue_trc, &right.blue_trc),
-                ) {
-                    ((Some(a), Some(b)), (Some(c), Some(d)), (Some(e), Some(f))) => {
-                        tone_curve_equivalent(a, b)
-                            && tone_curve_equivalent(c, d)
-                            && tone_curve_equivalent(e, f)
-                    }
-                    _ => false,
-                }
-        }
-        DataColorSpace::Gray => match (&left.gray_trc, &right.gray_trc) {
-            (Some(left), Some(right)) => tone_curve_equivalent(left, right),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn jxl_color_profile_equivalent(
-    source: &Path,
-    output: &Path,
-    source_description: Option<&String>,
-    tools: &ToolPaths,
-) -> bool {
-    if source_description.is_some_and(|profile| profile.to_ascii_lowercase().contains("srgb"))
-        && jxl_srgb_color_encoding_present(output, tools)
-    {
-        return true;
-    }
-    let Some(source_icc) = image_icc_profile(source) else {
-        return false;
-    };
-    let decoded = match temporary_verify_png() {
-        Ok(decoded) => decoded,
-        Err(_) => return false,
-    };
-    let decode_result = decode_for_metric(CodecKind::Jxl, output, &decoded, false, source, tools);
-    let output_icc = if decode_result.is_ok() {
-        image_icc_profile(&decoded)
-    } else {
-        None
-    };
-    let _ = fs::remove_file(decoded);
-    output_icc.is_some_and(|output_icc| icc_profiles_equivalent(&source_icc, &output_icc))
-}
-
-fn jxl_srgb_color_encoding_present(path: &Path, tools: &ToolPaths) -> bool {
-    let Ok(tool) = tools.get("jxlinfo") else {
-        return false;
-    };
-    let Ok(output) = Command::new(tool).arg(path).output() else {
-        return false;
-    };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout).contains("Transfer function: sRGB")
 }
 
 fn exiftool_tags(path: &Path, tools: &ToolPaths) -> Result<HashMap<String, String>> {
@@ -1170,6 +1027,7 @@ fn verify_output(
     image: &InputImage,
     output: &Path,
     codec: CodecKind,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
 ) -> Result<String> {
     let source_dimensions = oriented_dimensions(&image.path)?;
@@ -1182,17 +1040,8 @@ fn verify_output(
         oriented_dimensions(output)?
     } else {
         let decoded = temporary_verify_png()?;
-        let apply_orientation = encoder_input_mode(codec, &image.path) == EncoderInputMode::Direct
-            && matches!(codec, CodecKind::WebP | CodecKind::MozJpeg)
-            && source_has_orientation_transform(&image.path);
-        decode_for_metric(
-            codec,
-            output,
-            &decoded,
-            apply_orientation,
-            &image.path,
-            tools,
-        )?;
+        let mode = codecs.get(codec)?.input_mode(&image.path);
+        codecs.decode_for_metric(codec, output, &decoded, mode, &image.path, tools)?;
         let dimensions = image::image_dimensions(&decoded)?;
         let _ = fs::remove_file(decoded);
         dimensions
@@ -1210,7 +1059,7 @@ fn verify_output(
 
 fn temporary_verify_png() -> Result<PathBuf> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    Ok(crate::pipeline::private_temp_dir()?.join(format!(
+    Ok(private_temp_dir()?.join(format!(
         "verify-{}.png",
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )))
@@ -1235,15 +1084,6 @@ fn oriented_dimensions(path: &Path) -> Result<(u32, u32)> {
         | image::metadata::Orientation::Rotate270FlipH => (dimensions.1, dimensions.0),
         _ => dimensions,
     })
-}
-
-fn codec_extension(codec: CodecKind) -> &'static str {
-    match codec {
-        CodecKind::Jxl => "jxl",
-        CodecKind::Avif => "avif",
-        CodecKind::WebP => "webp",
-        CodecKind::MozJpeg => "jpg",
-    }
 }
 
 fn check_existing_output_ownership(
@@ -1828,15 +1668,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equivalent_encoded_icc_profiles_match_colorimetry() {
-        let adobe = ColorProfile::new_adobe_rgb().encode().unwrap();
-        let adobe_roundtrip = adobe.clone();
-        let srgb = ColorProfile::new_srgb().encode().unwrap();
-        assert!(icc_profiles_equivalent(&adobe, &adobe_roundtrip));
-        assert!(!icc_profiles_equivalent(&adobe, &srgb));
-    }
-
-    #[test]
     fn csv_blocks_formula_after_leading_controls() {
         assert_eq!(csv_escape(" \t=cmd"), "\"' \t=cmd\"");
         assert_eq!(csv_escape("plain"), "\"plain\"");
@@ -2018,5 +1849,170 @@ mod tests {
         fs::write(&output, b"tampered-bytes").unwrap();
         assert!(validate_entry_output_unmodified(&entry).is_err());
         assert!(validate_tracked_artifact_unmodified(&artifact).is_err());
+    }
+
+    #[cfg(unix)]
+    fn stub_exiftool(directory: &Path) -> ToolPaths {
+        use std::os::unix::fs::PermissionsExt;
+        let script = directory.join("exiftool");
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-json\" ]; then\n    printf '[]'\n    exit 0\n  fi\ndone\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ToolPaths::from_map(HashMap::from([("exiftool".to_string(), script)]))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_collection_converts_and_resumes_through_fake_codec_adapter() {
+        let directory = tempfile::tempdir().unwrap();
+        let input_dir = directory.path().join("photos");
+        let output_dir = directory.path().join("out");
+        let tools_dir = directory.path().join("bin");
+        fs::create_dir_all(&input_dir).unwrap();
+        fs::create_dir_all(&tools_dir).unwrap();
+
+        let source = input_dir.join("photo.png");
+        let mut raw = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut raw, 16, 16);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::NoCompression);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[120u8; 16 * 16 * 3]).unwrap();
+        }
+        fs::write(&source, raw).unwrap();
+
+        let codecs = CodecRegistry::from_adapters(vec![Box::new(
+            crate::codec::FakeCodecAdapter::new(CodecKind::Avif, "favif"),
+        )]);
+        let tools = stub_exiftool(&tools_dir);
+        let profile = QualityProfile::parse(QualityProfile::default_text()).unwrap();
+        let winner = AggregateEvaluation {
+            codec: CodecKind::Avif,
+            fidelity: crate::codec::FidelityClass::FullChroma,
+            settings: BTreeMap::from([("quality".to_string(), serde_json::Value::from(90))]),
+            approximation: false,
+            image_count: 1,
+            error_count: 0,
+            average_output_size: 100.0,
+            total_output_size: 100,
+            average_encode_ms: 5.0,
+            ssimulacra2_mean: 95.0,
+            ssimulacra2_p05: 95.0,
+            butteraugli_max: 0.5,
+            butteraugli_pnorm_mean: 0.2,
+            weighted_score: None,
+            passes: true,
+        };
+        let options = ConversionOptions {
+            copy_unsupported: false,
+            strict_metadata: false,
+            remove_gps: false,
+        };
+
+        let first = convert_collection(
+            &input_dir,
+            &output_dir,
+            &winner,
+            &profile,
+            &codecs,
+            &tools,
+            options,
+            "fake-1.0",
+            &[],
+            &Progress::off(),
+        )
+        .unwrap();
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].action, "converted");
+        assert!(output_dir.join("photo.favif").is_file());
+        assert!(first.source_hashes_stable);
+
+        let resumed = convert_collection(
+            &input_dir,
+            &output_dir,
+            &winner,
+            &profile,
+            &codecs,
+            &tools,
+            options,
+            "fake-1.0",
+            &[],
+            &Progress::off(),
+        )
+        .unwrap();
+        assert_eq!(resumed.files.len(), 1);
+        assert_eq!(resumed.files[0].action, "converted");
+        assert_eq!(resumed.files[0].encode_ms, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_collection_falls_back_to_original_when_fake_adapter_output_is_too_large() {
+        let directory = tempfile::tempdir().unwrap();
+        let input_dir = directory.path().join("photos");
+        let output_dir = directory.path().join("out");
+        let tools_dir = directory.path().join("bin");
+        fs::create_dir_all(&input_dir).unwrap();
+        fs::create_dir_all(&tools_dir).unwrap();
+
+        let source = input_dir.join("small.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([10, 20, 30]),
+        ))
+        .save(&source)
+        .unwrap();
+
+        let mut fake = crate::codec::FakeCodecAdapter::new(CodecKind::WebP, "fwebp");
+        fake.pad_output_bytes = 2048;
+        let codecs = CodecRegistry::from_adapters(vec![Box::new(fake)]);
+        let tools = stub_exiftool(&tools_dir);
+        let profile = QualityProfile::parse(QualityProfile::default_text()).unwrap();
+        let winner = AggregateEvaluation {
+            codec: CodecKind::WebP,
+            fidelity: crate::codec::FidelityClass::QuarterChroma,
+            settings: BTreeMap::from([("quality".to_string(), serde_json::Value::from(90))]),
+            approximation: false,
+            image_count: 1,
+            error_count: 0,
+            average_output_size: 2048.0,
+            total_output_size: 2048,
+            average_encode_ms: 5.0,
+            ssimulacra2_mean: 95.0,
+            ssimulacra2_p05: 95.0,
+            butteraugli_max: 0.5,
+            butteraugli_pnorm_mean: 0.2,
+            weighted_score: None,
+            passes: true,
+        };
+        let options = ConversionOptions {
+            copy_unsupported: false,
+            strict_metadata: false,
+            remove_gps: false,
+        };
+
+        let report = convert_collection(
+            &input_dir,
+            &output_dir,
+            &winner,
+            &profile,
+            &codecs,
+            &tools,
+            options,
+            "fake-1.0",
+            &[],
+            &Progress::off(),
+        )
+        .unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].action, "copied-original");
+        assert!(output_dir.join("small.png").is_file());
+        assert!(!output_dir.join("small.fwebp").exists());
     }
 }

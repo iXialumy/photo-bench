@@ -1,15 +1,15 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use photo_bench::benchmark::{AggregateEvaluation, BenchmarkOutcome, run_benchmark};
+use photo_bench::codec::{CodecKind, CodecRegistry};
 use photo_bench::config::{AppConfig, AppPaths};
 use photo_bench::conversion::{ConversionOptions, convert_collection, write_report_files};
 use photo_bench::db::BenchmarkDatabase;
 use photo_bench::input::{InputInventory, scan_collection_with_progress};
-use photo_bench::pipeline::ToolPaths;
 use photo_bench::profile::{QualityProfile, validate_profile_name};
 use photo_bench::profile_editor::{ProfilePickOutcome, edit_profile, pick_profile};
 use photo_bench::progress::{Progress, ProgressLevel};
-use photo_bench::tools::{ToolSource, detect_tools, install_missing, missing_tools};
+use photo_bench::tools::{ToolPaths, ToolSource, detect_tools, install_missing, missing_tools};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -470,8 +470,14 @@ fn execute_benchmark(
         Some(inventory) => inventory,
         None => scan_collection_with_progress(&input, std::slice::from_ref(workdir), progress)?,
     };
-    let required_tools =
-        benchmark_required_tools(&input, &config.codecs.allowlist, &inventory, &profile)?;
+    let codecs_registry = CodecRegistry::builtin();
+    let required_tools = benchmark_required_tools(
+        &input,
+        &config.codecs.allowlist,
+        &inventory,
+        &profile,
+        &codecs_registry,
+    )?;
     let statuses = checked_tool_statuses(paths, &required_tools)?;
     let tools = ToolPaths::from_statuses(&statuses);
     let tool_versions_json = tool_versions_json(&statuses, &required_tools)?;
@@ -509,7 +515,12 @@ fn execute_benchmark(
         );
     }
     let database = BenchmarkDatabase::open(&database_path)?;
-    let cached = database.load_reusable_measurements(&input, workdir, &tool_versions_json)?;
+    let cached = database.load_reusable_measurements(
+        &input,
+        workdir,
+        &tool_versions_json,
+        &codecs_registry,
+    )?;
     let run_id = database.insert_run(
         &input,
         workdir,
@@ -537,6 +548,7 @@ fn execute_benchmark(
         inventory,
         &config,
         &profile,
+        &codecs_registry,
         &tools,
         &cached,
         Some(&sink),
@@ -689,15 +701,17 @@ fn benchmark_required_tools(
     codecs: &[String],
     inventory: &photo_bench::input::InputInventory,
     profile: &photo_bench::profile::QualityProfile,
+    registry: &CodecRegistry,
 ) -> Result<std::collections::BTreeSet<&'static str>> {
     let mut required = std::collections::BTreeSet::from(["ssimulacra2", "butteraugli_main"]);
     for codec in codecs {
-        let codec = codec.parse::<photo_bench::codec::CodecKind>()?;
-        if !codec_has_benchmark_seed(codec, inventory, profile) {
+        let codec = codec.parse::<CodecKind>()?;
+        if !codec_has_benchmark_seed(codec, inventory, profile, registry) {
             continue;
         }
-        required.insert(encoder_tool_name(codec));
-        required.insert(decoder_tool_name(codec));
+        let adapter = registry.get(codec)?;
+        required.insert(adapter.encoder_tool());
+        required.insert(adapter.decoder_tool());
     }
     if input_has_avif(input) {
         required.insert("avifdec");
@@ -706,34 +720,36 @@ fn benchmark_required_tools(
 }
 
 fn codec_has_benchmark_seed(
-    codec: photo_bench::codec::CodecKind,
+    codec: CodecKind,
     inventory: &photo_bench::input::InputInventory,
     profile: &photo_bench::profile::QualityProfile,
+    registry: &CodecRegistry,
 ) -> bool {
     let seeds = photo_bench::benchmark::input_eligible_seeds(
-        photo_bench::codec::default_encoder_seeds(),
+        registry.default_seeds(),
         inventory,
         profile,
+        registry,
     );
     seeds.iter().any(|seed| seed.codec == codec)
 }
 
 fn conversion_required_tools(
     input: &Path,
-    codec: photo_bench::codec::CodecKind,
-) -> std::collections::BTreeSet<&'static str> {
+    codec: CodecKind,
+    registry: &CodecRegistry,
+) -> Result<std::collections::BTreeSet<&'static str>> {
+    let adapter = registry.get(codec)?;
     let mut required = std::collections::BTreeSet::from([
-        encoder_tool_name(codec),
-        decoder_tool_name(codec),
+        adapter.encoder_tool(),
+        adapter.decoder_tool(),
         "exiftool",
     ]);
-    if codec == photo_bench::codec::CodecKind::Jxl {
-        required.insert("jxlinfo");
-    }
+    required.extend(adapter.extra_conversion_tools().iter().copied());
     if input_has_avif(input) {
         required.insert("avifdec");
     }
-    required
+    Ok(required)
 }
 
 fn input_has_avif(input: &Path) -> bool {
@@ -750,15 +766,6 @@ fn input_has_avif(input: &Path) -> bool {
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
                 && !photo_bench::input::avif_is_animated(entry.path())
         })
-}
-
-fn decoder_tool_name(codec: photo_bench::codec::CodecKind) -> &'static str {
-    match codec {
-        photo_bench::codec::CodecKind::Jxl => "djxl",
-        photo_bench::codec::CodecKind::Avif => "avifdec",
-        photo_bench::codec::CodecKind::WebP => "dwebp",
-        photo_bench::codec::CodecKind::MozJpeg => "djpeg",
-    }
 }
 
 fn explicit_winner(codec: Option<String>, settings: Option<String>) -> Result<AggregateEvaluation> {
@@ -791,6 +798,7 @@ fn winner_from_benchmark(
     path: &Path,
     paths: &AppPaths,
     allow_tool_version_drift: bool,
+    codecs: &CodecRegistry,
 ) -> Result<AggregateEvaluation> {
     let summary: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
         path.join("benchmark-summary.json"),
@@ -802,7 +810,7 @@ fn winner_from_benchmark(
             .ok_or_else(|| anyhow::anyhow!("benchmark summary has no winner"))?,
     )?;
     if !allow_tool_version_drift {
-        let encoder = encoder_tool_name(winner.codec);
+        let encoder = codecs.get(winner.codec)?.encoder_tool();
         if let Some(benchmarked) = summary
             .get("tool_versions")
             .and_then(|versions| versions.get(encoder))
@@ -823,15 +831,6 @@ fn winner_from_benchmark(
     Ok(winner)
 }
 
-fn encoder_tool_name(codec: photo_bench::codec::CodecKind) -> &'static str {
-    match codec {
-        photo_bench::codec::CodecKind::Jxl => "cjxl",
-        photo_bench::codec::CodecKind::Avif => "avifenc",
-        photo_bench::codec::CodecKind::WebP => "cwebp",
-        photo_bench::codec::CodecKind::MozJpeg => "cjpeg",
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn convert_with_winner(
     paths: &AppPaths,
@@ -846,10 +845,11 @@ fn convert_with_winner(
     progress: &Progress,
 ) -> Result<()> {
     let config = AppConfig::load(paths)?;
+    let codecs = CodecRegistry::builtin();
     let profile_name = profile_name.unwrap_or(&config.general.default_profile);
     let profile = load_profile(paths, profile_name)?;
-    let encoder = encoder_tool_name(winner.codec);
-    let required_tools = conversion_required_tools(input, winner.codec);
+    let encoder = codecs.get(winner.codec)?.encoder_tool();
+    let required_tools = conversion_required_tools(input, winner.codec, &codecs)?;
     let tools = checked_tools(paths, &required_tools)?;
     let encoder_version = detect_tools(paths)
         .into_iter()
@@ -861,6 +861,7 @@ fn convert_with_winner(
         output,
         winner,
         &profile,
+        &codecs,
         &tools,
         ConversionOptions {
             copy_unsupported: copy_unsupported || config.general.copy_unsupported,
@@ -917,11 +918,13 @@ fn run_convert_command(
         .and_then(|path| path.canonicalize().ok())
         .into_iter()
         .collect();
+    let codecs = CodecRegistry::builtin();
     let winner = if let Some(benchmark) = benchmark {
         winner_from_benchmark(
             &benchmark,
             paths,
             allow_tool_version_drift || AppConfig::load(paths)?.general.allow_tool_version_drift,
+            &codecs,
         )?
     } else {
         explicit_winner(codec, settings)?

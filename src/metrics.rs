@@ -1,4 +1,4 @@
-use crate::pipeline::ToolPaths;
+use crate::tools::ToolPaths;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;

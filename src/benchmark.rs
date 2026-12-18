@@ -1,16 +1,13 @@
-use crate::codec::{CodecKind, EncoderSeed, FidelityClass};
+use crate::codec::{CodecKind, CodecRegistry, EncoderSeed, FidelityClass};
 use crate::config::AppConfig;
 use crate::input::{
     InputImage, InputInventory, decode_source_image, select_benchmark_images,
     write_decoded_canonical_png,
 };
 use crate::metrics::measure;
-use crate::pipeline::{
-    ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
-    prepare_intermediate_with_reference, source_has_orientation_transform,
-};
 use crate::profile::{MetricStat, QualityProfile, RequirementStrength};
 use crate::progress::{Bar, Progress, format_duration};
+use crate::tools::ToolPaths;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -97,6 +94,7 @@ pub fn run_benchmark(
     inventory: InputInventory,
     config: &AppConfig,
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
@@ -142,9 +140,9 @@ pub fn run_benchmark(
         workdir,
         progress,
     )?;
-    let mut seeds = crate::codec::default_encoder_seeds();
+    let mut seeds = codecs.default_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
-    let seeds = input_eligible_seeds(seeds, &inventory, profile);
+    let seeds = input_eligible_seeds(seeds, &inventory, profile, codecs);
 
     let total = progress.bar(0, TOTAL_TEMPLATE);
     let passes = PassProgress {
@@ -162,6 +160,7 @@ pub fn run_benchmark(
         "screening",
         &references,
         variants_root,
+        codecs,
         tools,
         cached,
         sink,
@@ -169,10 +168,13 @@ pub fn run_benchmark(
         &passes,
     )?;
     let mut screening_evaluations =
-        evaluate_configurations(&measurements, Stage::Screening, profile);
+        evaluate_configurations(&measurements, Stage::Screening, profile, codecs);
 
-    let refinement_seeds =
-        choose_refinement_seeds(&screening_evaluations, config.benchmark.refinement_budget);
+    let refinement_seeds = choose_refinement_seeds(
+        &screening_evaluations,
+        config.benchmark.refinement_budget,
+        codecs,
+    );
     if !refinement_seeds.is_empty() {
         let refined = evaluate_seeds(
             &refinement_seeds,
@@ -181,6 +183,7 @@ pub fn run_benchmark(
             "screening · refine 1",
             &references,
             variants_root,
+            codecs,
             tools,
             cached,
             sink,
@@ -188,7 +191,8 @@ pub fn run_benchmark(
             &passes,
         )?;
         measurements.extend(refined);
-        screening_evaluations = evaluate_configurations(&measurements, Stage::Screening, profile);
+        screening_evaluations =
+            evaluate_configurations(&measurements, Stage::Screening, profile, codecs);
     }
     progress.log(format!(
         "✓ screening  {} encodes  {}",
@@ -218,7 +222,7 @@ pub fn run_benchmark(
             })
             .collect()
     } else {
-        let validation_candidates = choose_validation_candidates(&screening_evaluations);
+        let validation_candidates = choose_validation_candidates(&screening_evaluations, codecs);
         evaluate_seeds(
             &validation_candidates,
             &validation,
@@ -226,6 +230,7 @@ pub fn run_benchmark(
             "validation",
             &references,
             variants_root,
+            codecs,
             tools,
             cached,
             sink,
@@ -234,7 +239,7 @@ pub fn run_benchmark(
         )?
     };
     let mut validation_evaluations =
-        evaluate_configurations(&validation_measurements, Stage::Validation, profile);
+        evaluate_configurations(&validation_measurements, Stage::Validation, profile, codecs);
 
     let mut remaining_refinements = config
         .benchmark
@@ -243,7 +248,7 @@ pub fn run_benchmark(
     let mut validation_pass = 0;
     loop {
         let validation_refinements =
-            choose_validation_refinements(&validation_evaluations, remaining_refinements);
+            choose_validation_refinements(&validation_evaluations, remaining_refinements, codecs);
         if validation_refinements.is_empty() {
             break;
         }
@@ -256,6 +261,7 @@ pub fn run_benchmark(
             &format!("validation · refine {validation_pass}"),
             &references,
             variants_root,
+            codecs,
             tools,
             cached,
             sink,
@@ -264,7 +270,7 @@ pub fn run_benchmark(
         )?;
         validation_measurements.extend(refined);
         validation_evaluations =
-            evaluate_configurations(&validation_measurements, Stage::Validation, profile);
+            evaluate_configurations(&validation_measurements, Stage::Validation, profile, codecs);
         if remaining_refinements == 0 {
             break;
         }
@@ -477,6 +483,7 @@ fn evaluate_seeds(
     pass: &str,
     references: &HashMap<String, PathBuf>,
     variants_root: &Path,
+    codecs_registry: &CodecRegistry,
     tools: &ToolPaths,
     cached: &[VariantMeasurement],
     sink: Option<&MeasurementSink<'_>>,
@@ -525,7 +532,7 @@ fn evaluate_seeds(
     let mut measured: Vec<_> = tasks
         .par_iter()
         .map(|(seed, image)| {
-            let _permit = memory_gate.acquire(estimate_task_memory(seed, image));
+            let _permit = memory_gate.acquire(estimate_task_memory(seed, image, codecs_registry));
             {
                 let mut codecs = codecs.lock().expect("codec progress mutex poisoned");
                 let codec = codecs
@@ -541,7 +548,15 @@ fn evaluate_seeds(
                     }
                 }
             }
-            let result = evaluate_one(seed, image, stage, references, variants_root, tools);
+            let result = evaluate_one(
+                seed,
+                image,
+                stage,
+                references,
+                variants_root,
+                codecs_registry,
+                tools,
+            );
             if let Some(sink) = sink {
                 sink(&result);
             }
@@ -710,9 +725,12 @@ impl Drop for MemoryPermit<'_> {
     }
 }
 
-fn estimate_task_memory(seed: &EncoderSeed, image: &InputImage) -> u64 {
+fn estimate_task_memory(seed: &EncoderSeed, image: &InputImage, codecs: &CodecRegistry) -> u64 {
     let pixels = u64::from(image.width).saturating_mul(u64::from(image.height));
-    if seed.settings.boolean("lossless_jpeg") == Some(true) {
+    let source_exact = codecs
+        .get(seed.codec)
+        .is_ok_and(|adapter| adapter.is_source_exact(&seed.settings.values));
+    if source_exact {
         128 * MIB + pixels.saturating_mul(32)
     } else {
         // Peak across encode, decode, and libjxl butteraugli/ssimulacra2 float pyramids.
@@ -821,6 +839,7 @@ fn evaluate_one(
     stage: Stage,
     references: &HashMap<String, PathBuf>,
     variants_root: &Path,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
 ) -> VariantMeasurement {
     let base = VariantMeasurement {
@@ -838,7 +857,7 @@ fn evaluate_one(
         butteraugli_pnorm: f64::NAN,
         error: None,
     };
-    match evaluate_one_inner(seed, image, stage, references, variants_root, tools) {
+    match evaluate_one_inner(seed, image, stage, references, variants_root, codecs, tools) {
         Ok((encode_ms, output_size, metrics)) => VariantMeasurement {
             encode_ms,
             output_size,
@@ -860,29 +879,29 @@ fn evaluate_one_inner(
     _stage: Stage,
     references: &HashMap<String, PathBuf>,
     variants_root: &Path,
+    codecs: &CodecRegistry,
     tools: &ToolPaths,
 ) -> Result<(u64, u64, crate::metrics::MetricValues)> {
     let variant_id = variant_id(seed, image);
     let variant_dir = variants_root.join(&variant_id);
     fs::create_dir_all(&variant_dir)?;
     let result = (|| {
-        let mode = encoder_input_mode(seed.codec, &image.path);
+        let adapter = codecs.get(seed.codec)?;
         let reference = references.get(&image.sha256).map(PathBuf::as_path);
-        let intermediate =
-            prepare_intermediate_with_reference(&image.path, reference, mode, &variant_dir)?;
-        let encoder_input = intermediate.as_deref().unwrap_or(&image.path);
-        let extension = match seed.codec {
-            CodecKind::Jxl => "jxl",
-            CodecKind::Avif => "avif",
-            CodecKind::WebP => "webp",
-            CodecKind::MozJpeg => "jpg",
-        };
-        let encoded = variant_dir.join(format!("output.{extension}"));
-        let encode_ms = encode_image(seed, encoder_input, &encoded, tools)?.as_millis() as u64;
-        let metrics = if seed.settings.boolean("lossless_jpeg") == Some(true) {
-            // Lossless JPEG transcoding preserves the JPEG reconstruction exactly. Decoder implementations
-            // can differ by tiny rounding amounts, so pixel-metric comparisons would measure the decoder
-            // rather than the transcode.
+        let encoded = variant_dir.join(format!("output.{}", adapter.extension()));
+        let (elapsed, mode) = codecs.encode_from_source(
+            seed,
+            &image.path,
+            reference,
+            &variant_dir,
+            &encoded,
+            tools,
+        )?;
+        let encode_ms = elapsed.as_millis() as u64;
+        let metrics = if adapter.is_source_exact(&seed.settings.values) {
+            // Source-exact transcoding preserves the source reconstruction exactly. Decoder
+            // implementations can differ by tiny rounding amounts, so pixel-metric comparisons
+            // would measure the decoder rather than the transcode.
             crate::metrics::MetricValues {
                 ssimulacra2: 100.0,
                 butteraugli_max: 0.0,
@@ -890,17 +909,7 @@ fn evaluate_one_inner(
             }
         } else {
             let decoded = variant_dir.join("decoded.png");
-            let apply_orientation = mode == crate::pipeline::EncoderInputMode::Direct
-                && matches!(seed.codec, CodecKind::WebP | CodecKind::MozJpeg)
-                && source_has_orientation_transform(&image.path);
-            decode_for_metric(
-                seed.codec,
-                &encoded,
-                &decoded,
-                apply_orientation,
-                &image.path,
-                tools,
-            )?;
+            codecs.decode_for_metric(seed.codec, &encoded, &decoded, mode, &image.path, tools)?;
             let reference = references
                 .get(&image.sha256)
                 .ok_or_else(|| anyhow::anyhow!("missing canonical reference"))?;
@@ -935,6 +944,7 @@ pub fn evaluate_configurations(
     measurements: &[VariantMeasurement],
     stage: Stage,
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
 ) -> Vec<AggregateEvaluation> {
     let mut groups: BTreeMap<(CodecKind, FidelityClass, String), Vec<&VariantMeasurement>> =
         BTreeMap::new();
@@ -950,7 +960,9 @@ pub fn evaluate_configurations(
     }
     groups
         .into_iter()
-        .map(|((codec, fidelity, _), group)| evaluate_group(codec, fidelity, &group, profile))
+        .map(|((codec, fidelity, _), group)| {
+            evaluate_group(codec, fidelity, &group, profile, codecs)
+        })
         .collect()
 }
 
@@ -959,6 +971,7 @@ fn evaluate_group(
     fidelity: FidelityClass,
     group: &[&VariantMeasurement],
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
 ) -> AggregateEvaluation {
     let successful: Vec<_> = group
         .iter()
@@ -994,7 +1007,7 @@ fn evaluate_group(
             constraint.op.compare(value, constraint.value),
         );
     }
-    let passes = fidelity_allowed(profile, codec, fidelity, &group[0].settings)
+    let passes = fidelity_allowed(profile, codec, fidelity, &group[0].settings, codecs)
         && !successful.is_empty()
         && group.iter().all(|measurement| measurement.error.is_none())
         && profile.gate.evaluate(&outcomes).unwrap_or(false);
@@ -1047,6 +1060,7 @@ pub fn input_eligible_seeds(
     mut seeds: Vec<EncoderSeed>,
     inventory: &InputInventory,
     profile: &QualityProfile,
+    codecs: &CodecRegistry,
 ) -> Vec<EncoderSeed> {
     let full_chroma_required = profile.fidelity.iter().any(|requirement| {
         requirement.dimension == "chroma"
@@ -1061,31 +1075,29 @@ pub fn input_eligible_seeds(
     {
         seeds.retain(|seed| seed.fidelity != FidelityClass::FullChroma);
     }
-    if seeds.iter().any(|seed| seed.codec == CodecKind::Jxl)
-        && inventory.images.iter().all(|image| {
-            image
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg")
-                })
+    let present_codecs: std::collections::BTreeSet<_> =
+        seeds.iter().map(|seed| seed.codec).collect();
+    for kind in present_codecs {
+        if let Ok(adapter) = codecs.get(kind) {
+            seeds.extend(adapter.extra_eligible_seeds(inventory));
+        }
+    }
+    seeds.retain(|seed| {
+        codecs.get(seed.codec).is_ok_and(|adapter| {
+            adapter
+                .check_collection_eligibility(&seed.settings.values, &inventory.images)
+                .is_ok()
         })
-    {
-        seeds.push(crate::codec::jpeg_xl_lossless_seed());
-    }
-    if inventory.images.iter().any(|image| image.has_alpha) {
-        seeds.retain(|seed| seed.codec != CodecKind::MozJpeg);
-    }
-    if inventory
-        .images
-        .iter()
-        .any(|image| image.width > 16_383 || image.height > 16_383)
-    {
-        seeds.retain(|seed| seed.codec != CodecKind::WebP);
-    }
-    seeds
-        .retain(|seed| fidelity_allowed(profile, seed.codec, seed.fidelity, &seed.settings.values));
+    });
+    seeds.retain(|seed| {
+        fidelity_allowed(
+            profile,
+            seed.codec,
+            seed.fidelity,
+            &seed.settings.values,
+            codecs,
+        )
+    });
     seeds
 }
 
@@ -1094,6 +1106,7 @@ fn fidelity_allowed(
     codec: CodecKind,
     fidelity: FidelityClass,
     settings: &BTreeMap<String, serde_json::Value>,
+    codecs: &CodecRegistry,
 ) -> bool {
     profile
         .fidelity
@@ -1110,7 +1123,9 @@ fn fidelity_allowed(
                 let Some(required) = parse_bit_depth(&requirement.class) else {
                     return false;
                 };
-                seed_bit_depth(codec, settings) >= required
+                codecs
+                    .get(codec)
+                    .is_ok_and(|adapter| adapter.bit_depth(settings) >= required)
             }
             _ => false,
         })
@@ -1125,30 +1140,6 @@ fn parse_bit_depth(class: &str) -> Option<u32> {
         class.parse().ok()
     } else {
         digits.parse().ok()
-    }
-}
-
-fn seed_bit_depth(codec: CodecKind, settings: &BTreeMap<String, serde_json::Value>) -> u32 {
-    match codec {
-        CodecKind::Avif => settings
-            .get("depth")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|depth| depth.parse().ok())
-            .unwrap_or(8),
-        CodecKind::Jxl
-            if settings
-                .get("lossless_jpeg")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true) =>
-        {
-            8
-        }
-        CodecKind::Jxl => settings
-            .get("bit_depth")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|depth| u32::try_from(depth).ok())
-            .unwrap_or(8),
-        CodecKind::WebP | CodecKind::MozJpeg => 8,
     }
 }
 
@@ -1183,20 +1174,27 @@ fn percentile(values: &[f64], percent: u8) -> Option<f64> {
     values.get(rank.saturating_sub(1)).copied()
 }
 
-fn choose_refinement_seeds(evaluations: &[AggregateEvaluation], budget: usize) -> Vec<EncoderSeed> {
+fn choose_refinement_seeds(
+    evaluations: &[AggregateEvaluation],
+    budget: usize,
+    codecs: &CodecRegistry,
+) -> Vec<EncoderSeed> {
     let mut seeds = Vec::new();
     for group in group_evaluations(evaluations) {
         if seeds.len() >= budget {
             break;
         }
-        if let Some(seed) = refinement_seed_for_group(&group) {
+        if let Some(seed) = refinement_seed_for_group(&group, codecs) {
             seeds.push(seed);
         }
     }
     seeds
 }
 
-fn choose_validation_candidates(evaluations: &[AggregateEvaluation]) -> Vec<EncoderSeed> {
+fn choose_validation_candidates(
+    evaluations: &[AggregateEvaluation],
+    codecs: &CodecRegistry,
+) -> Vec<EncoderSeed> {
     group_evaluations(evaluations)
         .into_iter()
         .filter_map(|group| {
@@ -1206,8 +1204,16 @@ fn choose_validation_candidates(evaluations: &[AggregateEvaluation]) -> Vec<Enco
                 .collect();
             let selected = if passing.is_empty() {
                 group.iter().max_by(|left, right| {
-                    quality_goodness(left.codec, &left.settings)
-                        .partial_cmp(&quality_goodness(right.codec, &right.settings))
+                    let left_goodness = codecs
+                        .get(left.codec)
+                        .ok()
+                        .and_then(|adapter| adapter.quality_goodness(&left.settings));
+                    let right_goodness = codecs
+                        .get(right.codec)
+                        .ok()
+                        .and_then(|adapter| adapter.quality_goodness(&right.settings));
+                    left_goodness
+                        .partial_cmp(&right_goodness)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
             } else {
@@ -1227,6 +1233,7 @@ fn choose_validation_candidates(evaluations: &[AggregateEvaluation]) -> Vec<Enco
 fn choose_validation_refinements(
     evaluations: &[AggregateEvaluation],
     budget: usize,
+    codecs: &CodecRegistry,
 ) -> Vec<EncoderSeed> {
     let mut seeds = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1242,13 +1249,23 @@ fn choose_validation_refinements(
             continue;
         }
         let Some(best) = group.iter().max_by(|left, right| {
-            quality_goodness(left.codec, &left.settings)
-                .partial_cmp(&quality_goodness(right.codec, &right.settings))
+            let left_goodness = codecs
+                .get(left.codec)
+                .ok()
+                .and_then(|adapter| adapter.quality_goodness(&left.settings));
+            let right_goodness = codecs
+                .get(right.codec)
+                .ok()
+                .and_then(|adapter| adapter.quality_goodness(&right.settings));
+            left_goodness
+                .partial_cmp(&right_goodness)
                 .unwrap_or(std::cmp::Ordering::Equal)
         }) else {
             continue;
         };
-        if let Some(seed) = step_quality_up(seed_from_evaluation(best)) {
+        if let Ok(adapter) = codecs.get(best.codec)
+            && let Some(seed) = adapter.step_quality_up(seed_from_evaluation(best))
+        {
             let key = format!(
                 "{}:{}:{}",
                 seed.codec,
@@ -1275,7 +1292,10 @@ fn group_evaluations(evaluations: &[AggregateEvaluation]) -> Vec<Vec<&AggregateE
     groups.into_values().collect()
 }
 
-fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSeed> {
+fn refinement_seed_for_group(
+    group: &[&AggregateEvaluation],
+    codecs: &CodecRegistry,
+) -> Option<EncoderSeed> {
     let base_evaluation = if group.iter().any(|evaluation| evaluation.passes) {
         group
             .iter()
@@ -1286,27 +1306,33 @@ fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSe
             })?
     } else {
         group.iter().min_by(|left, right| {
-            effort_axis_value(left.codec, &left.settings)
-                .unwrap_or(0.0)
-                .total_cmp(&effort_axis_value(right.codec, &right.settings).unwrap_or(0.0))
+            let left_effort = codecs
+                .get(left.codec)
+                .ok()
+                .and_then(|adapter| adapter.effort_axis(&left.settings))
+                .unwrap_or(0.0);
+            let right_effort = codecs
+                .get(right.codec)
+                .ok()
+                .and_then(|adapter| adapter.effort_axis(&right.settings))
+                .unwrap_or(0.0);
+            left_effort.total_cmp(&right_effort)
         })?
     };
     let mut seed = seed_from_evaluation(base_evaluation);
-    quality_axis_value(seed.codec, &seed.settings.values)?;
+    let adapter = codecs.get(seed.codec).ok()?;
+    adapter.quality_axis(&seed.settings.values)?;
     let passing: Vec<f64> = group
         .iter()
         .filter(|evaluation| evaluation.passes)
-        .filter_map(|evaluation| quality_goodness(evaluation.codec, &evaluation.settings))
+        .filter_map(|evaluation| adapter.quality_goodness(&evaluation.settings))
         .collect();
     let failing: Vec<f64> = group
         .iter()
         .filter(|evaluation| !evaluation.passes)
-        .filter_map(|evaluation| quality_goodness(evaluation.codec, &evaluation.settings))
+        .filter_map(|evaluation| adapter.quality_goodness(&evaluation.settings))
         .collect();
-    let (lower_endpoint, upper_endpoint) = match seed.codec {
-        CodecKind::Jxl => (-3.0, -0.1),
-        _ => (50.0, 100.0),
-    };
+    let (lower_endpoint, upper_endpoint) = adapter.quality_goodness_bounds();
     let target = if passing.is_empty() {
         let best_failure = failing.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         (best_failure + upper_endpoint) / 2.0
@@ -1325,7 +1351,7 @@ fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSe
             (low + high) / 2.0
         }
     };
-    set_quality_goodness(seed.codec, &mut seed.settings.values, target);
+    adapter.set_quality_goodness(&mut seed.settings.values, target);
     let key = serde_json::to_string(&seed.settings.values).unwrap_or_default();
     if group
         .iter()
@@ -1337,36 +1363,6 @@ fn refinement_seed_for_group(group: &[&AggregateEvaluation]) -> Option<EncoderSe
     }
 }
 
-fn quality_goodness(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
-    let axis = quality_axis_value(codec, settings)?;
-    Some(match codec {
-        CodecKind::Jxl => -axis,
-        _ => axis,
-    })
-}
-
-fn set_quality_goodness(codec: CodecKind, settings: &mut BTreeMap<String, Value>, goodness: f64) {
-    match codec {
-        CodecKind::Jxl => set_quality_axis(codec, settings, -goodness),
-        _ => set_quality_axis(codec, settings, goodness),
-    }
-}
-
-fn effort_axis_value(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
-    let key = match codec {
-        CodecKind::Jxl => "effort",
-        CodecKind::Avif => {
-            return settings
-                .get("speed")
-                .and_then(Value::as_f64)
-                .map(|speed| -speed);
-        }
-        CodecKind::WebP => "method",
-        CodecKind::MozJpeg => return Some(0.0),
-    };
-    settings.get(key).and_then(Value::as_f64)
-}
-
 fn seed_from_evaluation(evaluation: &AggregateEvaluation) -> EncoderSeed {
     EncoderSeed {
         codec: evaluation.codec,
@@ -1376,39 +1372,6 @@ fn seed_from_evaluation(evaluation: &AggregateEvaluation) -> EncoderSeed {
         },
         approximation: false,
     }
-}
-
-fn quality_axis_value(codec: CodecKind, settings: &BTreeMap<String, Value>) -> Option<f64> {
-    match codec {
-        CodecKind::Jxl => settings.get("distance").and_then(Value::as_f64),
-        _ => settings.get("quality").and_then(Value::as_f64),
-    }
-}
-
-fn set_quality_axis(codec: CodecKind, settings: &mut BTreeMap<String, Value>, value: f64) {
-    let key = match codec {
-        CodecKind::Jxl => "distance",
-        _ => "quality",
-    };
-    let value = if codec == CodecKind::Jxl || codec == CodecKind::WebP {
-        Value::from((value * 100.0).round() / 100.0)
-    } else {
-        Value::from(value.round().clamp(0.0, 100.0) as i64)
-    };
-    settings.insert(key.to_string(), value);
-}
-
-fn step_quality_up(mut seed: EncoderSeed) -> Option<EncoderSeed> {
-    let current = quality_axis_value(seed.codec, &seed.settings.values)?;
-    let next = match seed.codec {
-        CodecKind::Jxl => (current * 0.85).max(0.1),
-        _ => (current + (100.0 - current) * 0.5).min(100.0),
-    };
-    if (next - current).abs() < 0.01 {
-        return None;
-    }
-    set_quality_axis(seed.codec, &mut seed.settings.values, next);
-    Some(seed)
 }
 
 fn choose_winner(
@@ -1462,17 +1425,20 @@ mod tests {
         .unwrap();
         let avif = BTreeMap::from([("depth".into(), Value::from("10"))]);
         let webp = BTreeMap::new();
+        let codecs = CodecRegistry::builtin();
         assert!(fidelity_allowed(
             &profile,
             CodecKind::Avif,
             FidelityClass::FullChroma,
-            &avif
+            &avif,
+            &codecs,
         ));
         assert!(!fidelity_allowed(
             &profile,
             CodecKind::WebP,
             FidelityClass::QuarterChroma,
-            &webp
+            &webp,
+            &codecs,
         ));
     }
 
@@ -1495,8 +1461,10 @@ mod tests {
             weighted_score: None,
             passes: false,
         });
-        let up = step_quality_up(jxl).unwrap();
-        assert!(quality_axis_value(up.codec, &up.settings.values).unwrap() < 1.0);
+        let codecs = CodecRegistry::builtin();
+        let adapter = codecs.get(jxl.codec).unwrap();
+        let up = adapter.step_quality_up(jxl).unwrap();
+        assert!(adapter.quality_axis(&up.settings.values).unwrap() < 1.0);
     }
 
     #[test]
@@ -1654,8 +1622,12 @@ mod tests {
         };
         let lossy = crate::codec::default_encoder_seeds()[0].clone();
         let lossless = crate::codec::jpeg_xl_lossless_seed();
-        assert!(estimate_task_memory(&lossy, &image) > 5 * GIB);
-        assert!(estimate_task_memory(&lossless, &image) < estimate_task_memory(&lossy, &image));
+        let codecs = CodecRegistry::builtin();
+        assert!(estimate_task_memory(&lossy, &image, &codecs) > 5 * GIB);
+        assert!(
+            estimate_task_memory(&lossless, &image, &codecs)
+                < estimate_task_memory(&lossy, &image, &codecs)
+        );
     }
 
     #[test]
@@ -1828,5 +1800,101 @@ mod tests {
             assert!(!dead.exists());
             assert!(live.exists());
         }
+    }
+
+    #[test]
+    fn run_benchmark_selects_smallest_passing_candidate_with_fake_adapter() {
+        let directory = tempfile::tempdir().unwrap();
+        let input_dir = directory.path().join("photos");
+        let workdir = directory.path().join("work");
+        fs::create_dir_all(&input_dir).unwrap();
+        let photo = input_dir.join("sample.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([40, 120, 200]),
+        ))
+        .save(&photo)
+        .unwrap();
+
+        let mut fake = crate::codec::FakeCodecAdapter::new(CodecKind::Jxl, "fjxl");
+        fake.source_exact = true;
+        fake.seeds = vec![
+            EncoderSeed {
+                codec: CodecKind::Jxl,
+                fidelity: FidelityClass::SourceExact,
+                settings: crate::codec::EncoderSettings::new([
+                    ("quality".to_string(), Value::from(90)),
+                    ("size_hint".to_string(), Value::from(4096)),
+                ]),
+                approximation: false,
+            },
+            EncoderSeed {
+                codec: CodecKind::Jxl,
+                fidelity: FidelityClass::SourceExact,
+                settings: crate::codec::EncoderSettings::new([
+                    ("quality".to_string(), Value::from(95)),
+                    ("size_hint".to_string(), Value::from(128)),
+                ]),
+                approximation: false,
+            },
+        ];
+        let codecs = CodecRegistry::from_adapters(vec![Box::new(fake)]);
+        let mut config = AppConfig::default();
+        config.codecs.allowlist = vec!["jxl".to_string()];
+        config.benchmark.refinement_budget = 0;
+        let profile = QualityProfile::parse(QualityProfile::default_text()).unwrap();
+        let inventory = crate::input::scan_collection(&input_dir).unwrap();
+        let recorded = Mutex::new(Vec::new());
+        let sink = |measurement: &VariantMeasurement| {
+            recorded.lock().unwrap().push(measurement.clone());
+        };
+
+        let outcome = run_benchmark(
+            &input_dir,
+            &workdir,
+            inventory,
+            &config,
+            &profile,
+            &codecs,
+            &ToolPaths::default(),
+            &[],
+            Some(&sink),
+            &Progress::off(),
+        )
+        .unwrap();
+
+        let winner = outcome.winner.expect("expected a passing winner");
+        assert_eq!(winner.codec, CodecKind::Jxl);
+        assert_eq!(
+            winner.settings.get("size_hint").and_then(Value::as_i64),
+            Some(128)
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fake_adapter_eligibility_filters_seeds() {
+        let mut fake = crate::codec::FakeCodecAdapter::new(CodecKind::MozJpeg, "fjpg");
+        fake.reject_alpha = true;
+        let codecs = CodecRegistry::from_adapters(vec![Box::new(fake)]);
+        let profile = QualityProfile::parse(QualityProfile::default_text()).unwrap();
+        let inventory = InputInventory {
+            images: vec![InputImage {
+                path: PathBuf::from("alpha.png"),
+                relative_path: PathBuf::from("alpha.png"),
+                size_bytes: 100,
+                width: 16,
+                height: 16,
+                sha256: "abc".into(),
+                stats: crate::input::VisualStats::default(),
+                chroma: None,
+                has_alpha: true,
+            }],
+            unsupported: Vec::new(),
+            sidecars: Vec::new(),
+        };
+        let eligible = input_eligible_seeds(codecs.default_seeds(), &inventory, &profile, &codecs);
+        assert!(eligible.is_empty());
     }
 }
