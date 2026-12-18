@@ -125,7 +125,7 @@ pub fn run_benchmark(
             input_root.display()
         );
     }
-    let (screening, validation, exhaustive) = select_benchmark_images(
+    let (mut screening, mut validation, exhaustive) = select_benchmark_images(
         &inventory.images,
         config.benchmark.exhaustive_threshold,
         config.benchmark.sampled_total,
@@ -136,6 +136,14 @@ pub fn run_benchmark(
         bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
     }
     let references = prepare_references(&screening, &validation, workdir, progress)?;
+    screening.retain(|image| references.contains_key(&image.sha256));
+    validation.retain(|image| references.contains_key(&image.sha256));
+    if screening.is_empty() {
+        bail!("no decodable input images available for benchmarking");
+    }
+    if validation.is_empty() {
+        validation = screening.clone();
+    }
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
     let seeds = input_eligible_seeds(seeds, &inventory, profile);
@@ -302,8 +310,9 @@ fn prepare_references(
     let bar = progress.bar(unique.len() as u64, REFERENCES_TEMPLATE);
     bar.set_message("references");
     let mut references = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for image in screening.iter().chain(validation.iter()) {
-        if references.contains_key(&image.sha256) {
+        if !seen.insert(image.sha256.as_str()) {
             continue;
         }
         let current_sha256 = crate::input::sha256_file(&image.path)
@@ -317,9 +326,14 @@ fn prepare_references(
         let output = workdir
             .join("references")
             .join(format!("{}.png", image.sha256));
-        write_canonical_png(&image.path, &output).with_context(|| {
-            format!("creating canonical reference for {}", image.path.display())
-        })?;
+        if let Err(error) = write_canonical_png(&image.path, &output) {
+            progress.log(format!(
+                "! skipping undecodable image {}: {error:#}",
+                image.relative_path.display()
+            ));
+            bar.inc(1);
+            continue;
+        }
         references.insert(image.sha256.clone(), output);
         bar.inc(1);
     }
@@ -1607,6 +1621,45 @@ mod tests {
         };
         let error = prepare_references(&[image], &[], &workdir, &Progress::off()).unwrap_err();
         assert!(error.to_string().contains("changed since scan"));
+    }
+
+    #[test]
+    fn prepare_references_skips_undecodable_header_valid_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid_path = directory.path().join("valid.png");
+        let damaged_path = directory.path().join("damaged.png");
+        let workdir = directory.path().join("work");
+
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([80, 120, 160]),
+        ))
+        .save(&valid_path)
+        .unwrap();
+        let mut damaged_bytes = fs::read(&valid_path).unwrap();
+        let idat_pos = damaged_bytes
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .unwrap();
+        // Corrupt the IDAT payload bytes so IHDR is valid but full pixel decode fails.
+        for byte in &mut damaged_bytes[idat_pos + 4..] {
+            *byte ^= 0xff;
+        }
+        fs::write(&damaged_path, damaged_bytes).unwrap();
+
+        let inventory = crate::input::scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 2);
+
+        let references =
+            prepare_references(&inventory.images, &[], &workdir, &Progress::off()).unwrap();
+        assert_eq!(references.len(), 1);
+        let valid_image = inventory
+            .images
+            .iter()
+            .find(|img| img.relative_path == Path::new("valid.png"))
+            .unwrap();
+        assert!(references.contains_key(&valid_image.sha256));
     }
 
     #[test]
