@@ -128,25 +128,20 @@ pub fn run_benchmark(
             input_root.display()
         );
     }
-    let (mut screening, mut validation, exhaustive) = select_benchmark_images(
+    let PreparedSamples {
+        screening,
+        validation,
+        exhaustive,
+        references,
+    } = select_and_prepare_references(
         &inventory.images,
         config.benchmark.exhaustive_threshold,
         config.benchmark.sampled_total,
         config.benchmark.screening_images,
         config.benchmark.validation_images,
-    );
-    if screening.is_empty() {
-        bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
-    }
-    let references = prepare_references(&screening, &validation, workdir, progress)?;
-    screening.retain(|image| references.contains_key(&image.sha256));
-    validation.retain(|image| references.contains_key(&image.sha256));
-    if screening.is_empty() {
-        bail!("no decodable input images available for benchmarking");
-    }
-    if validation.is_empty() {
-        validation = screening.clone();
-    }
+        workdir,
+        progress,
+    )?;
     let mut seeds = crate::codec::default_encoder_seeds();
     filter_codecs(&mut seeds, &config.codecs.allowlist)?;
     let seeds = input_eligible_seeds(seeds, &inventory, profile);
@@ -298,24 +293,85 @@ pub fn run_benchmark(
     })
 }
 
+struct PreparedSamples {
+    screening: Vec<InputImage>,
+    validation: Vec<InputImage>,
+    exhaustive: bool,
+    references: HashMap<String, PathBuf>,
+}
+
+fn select_and_prepare_references(
+    candidates: &[InputImage],
+    exhaustive_threshold: usize,
+    sampled_total: usize,
+    screening_images: usize,
+    validation_images: usize,
+    workdir: &Path,
+    progress: &Progress,
+) -> Result<PreparedSamples> {
+    let mut pool = candidates.to_vec();
+    let mut references = HashMap::new();
+    loop {
+        let (screening, validation, exhaustive) = select_benchmark_images(
+            &pool,
+            exhaustive_threshold,
+            sampled_total,
+            screening_images,
+            validation_images,
+        );
+        if screening.is_empty() {
+            if pool.len() < candidates.len() {
+                bail!("no decodable input images available for benchmarking");
+            }
+            bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
+        }
+        let undecodable =
+            prepare_references_into(&screening, &validation, workdir, progress, &mut references)?;
+        if undecodable.is_empty() {
+            return Ok(PreparedSamples {
+                screening,
+                validation,
+                exhaustive,
+                references,
+            });
+        }
+        pool.retain(|image| !undecodable.contains(&image.sha256));
+    }
+}
+
+#[cfg(test)]
 fn prepare_references(
     screening: &[InputImage],
     validation: &[InputImage],
     workdir: &Path,
     progress: &Progress,
 ) -> Result<HashMap<String, PathBuf>> {
+    let mut references = HashMap::new();
+    prepare_references_into(screening, validation, workdir, progress, &mut references)?;
+    Ok(references)
+}
+
+fn prepare_references_into(
+    screening: &[InputImage],
+    validation: &[InputImage],
+    workdir: &Path,
+    progress: &Progress,
+    references: &mut HashMap<String, PathBuf>,
+) -> Result<std::collections::HashSet<String>> {
     let started = Instant::now();
-    let unique: std::collections::HashSet<_> = screening
+    let pending: std::collections::HashSet<_> = screening
         .iter()
         .chain(validation.iter())
+        .filter(|image| !references.contains_key(&image.sha256))
         .map(|image| &image.sha256)
         .collect();
-    let bar = progress.bar(unique.len() as u64, REFERENCES_TEMPLATE);
+    let bar = progress.bar(pending.len() as u64, REFERENCES_TEMPLATE);
     bar.set_message("references");
-    let mut references = HashMap::new();
     let mut seen = std::collections::HashSet::new();
+    let mut undecodable = std::collections::HashSet::new();
+    let mut created = 0usize;
     for image in screening.iter().chain(validation.iter()) {
-        if !seen.insert(image.sha256.as_str()) {
+        if references.contains_key(&image.sha256) || !seen.insert(image.sha256.as_str()) {
             continue;
         }
         let current_sha256 = crate::input::sha256_file(&image.path)
@@ -336,6 +392,7 @@ fn prepare_references(
                     "! skipping undecodable image {}: {error:#}",
                     image.relative_path.display()
                 ));
+                undecodable.insert(image.sha256.clone());
                 bar.inc(1);
                 continue;
             }
@@ -344,15 +401,18 @@ fn prepare_references(
             format!("creating canonical reference for {}", image.path.display())
         })?;
         references.insert(image.sha256.clone(), output);
+        created += 1;
         bar.inc(1);
     }
     bar.finish_and_clear();
-    progress.log(format!(
-        "✓ references  {} images  {}",
-        references.len(),
-        format_duration(started.elapsed())
-    ));
-    Ok(references)
+    if created > 0 {
+        progress.log(format!(
+            "✓ references  {} images  {}",
+            references.len(),
+            format_duration(started.elapsed())
+        ));
+    }
+    Ok(undecodable)
 }
 
 fn filter_codecs(seeds: &mut Vec<EncoderSeed>, allowlist: &[String]) -> Result<()> {
@@ -1697,6 +1757,56 @@ mod tests {
                 .to_string()
                 .contains("creating canonical reference for")
         );
+    }
+
+    #[test]
+    fn select_and_prepare_references_replaces_undecodable_samples() {
+        let directory = tempfile::tempdir().unwrap();
+        let workdir = directory.path().join("work");
+
+        for (index, color) in [[20, 40, 60], [100, 140, 180], [220, 200, 160]]
+            .into_iter()
+            .enumerate()
+        {
+            let path = directory.path().join(format!("valid_{index}.png"));
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb(color)))
+                .save(&path)
+                .unwrap();
+        }
+        let mut damaged_bytes = fs::read(directory.path().join("valid_0.png")).unwrap();
+        let idat_pos = damaged_bytes
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .unwrap();
+        for byte in &mut damaged_bytes[idat_pos + 4..] {
+            *byte ^= 0xff;
+        }
+        fs::write(directory.path().join("damaged.png"), damaged_bytes).unwrap();
+
+        let inventory = crate::input::scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 4);
+
+        let PreparedSamples {
+            screening,
+            validation,
+            exhaustive,
+            references,
+        } = select_and_prepare_references(
+            &inventory.images,
+            1,
+            2,
+            1,
+            1,
+            &workdir,
+            &Progress::off(),
+        )
+        .unwrap();
+        assert!(!exhaustive);
+        assert_eq!(screening.len(), 1);
+        assert_eq!(validation.len(), 1);
+        assert_ne!(screening[0].sha256, validation[0].sha256);
+        assert!(references.contains_key(&screening[0].sha256));
+        assert!(references.contains_key(&validation[0].sha256));
     }
 
     #[test]
