@@ -11,8 +11,8 @@ use moxcms::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -132,70 +132,66 @@ pub fn scan_collection_with_progress(
     let avif_decode_lock = Mutex::new(());
     let scanned: Vec<Result<ScannedEntry>> = entries
         .into_par_iter()
-        .map_init(
-            || vec![0u8; 64 * 1024],
-            |buffer, (path, size_bytes)| {
-                let relative_path = path.strip_prefix(root)?.to_path_buf();
-                let extension = path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let entry = if SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
-                    match inspect_image(
-                        &path,
-                        relative_path.clone(),
+        .map(|(path, size_bytes)| {
+            let relative_path = path.strip_prefix(root)?.to_path_buf();
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let entry = if SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+                match inspect_image(
+                    &path,
+                    relative_path.clone(),
+                    size_bytes,
+                    &extension,
+                    &avif_decode_lock,
+                ) {
+                    Ok(image) => ScannedEntry::Image(image),
+                    Err(_error) => ScannedEntry::Unsupported(UnsupportedFile {
+                        path,
+                        relative_path,
                         size_bytes,
-                        &extension,
-                        buffer,
-                        &avif_decode_lock,
+                    }),
+                }
+            } else if extension == "xmp" {
+                ScannedEntry::Sidecar(UnsupportedFile {
+                    path,
+                    relative_path,
+                    size_bytes,
+                })
+            } else {
+                ScannedEntry::Unsupported(UnsupportedFile {
+                    path,
+                    relative_path,
+                    size_bytes,
+                })
+            };
+            bar.inc(1);
+            if lines_only {
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                let decile = done * 10 / total_files;
+                let mut previous = reported_decile.load(Ordering::Relaxed);
+                while decile > previous {
+                    match reported_decile.compare_exchange_weak(
+                        previous,
+                        decile,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
                     ) {
-                        Ok(image) => ScannedEntry::Image(image),
-                        Err(_error) => ScannedEntry::Unsupported(UnsupportedFile {
-                            path,
-                            relative_path,
-                            size_bytes,
-                        }),
-                    }
-                } else if extension == "xmp" {
-                    ScannedEntry::Sidecar(UnsupportedFile {
-                        path,
-                        relative_path,
-                        size_bytes,
-                    })
-                } else {
-                    ScannedEntry::Unsupported(UnsupportedFile {
-                        path,
-                        relative_path,
-                        size_bytes,
-                    })
-                };
-                bar.inc(1);
-                if lines_only {
-                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    let decile = done * 10 / total_files;
-                    let mut previous = reported_decile.load(Ordering::Relaxed);
-                    while decile > previous {
-                        match reported_decile.compare_exchange_weak(
-                            previous,
-                            decile,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        ) {
-                            Ok(_) => {
-                                progress.log(format!(
-                                    "scanning {}%  {done}/{total_files} files",
-                                    decile * 10
-                                ));
-                                break;
-                            }
-                            Err(actual) => previous = actual,
+                        Ok(_) => {
+                            progress.log(format!(
+                                "scanning {}%  {done}/{total_files} files",
+                                decile * 10
+                            ));
+                            break;
                         }
+                        Err(actual) => previous = actual,
                     }
                 }
-                Ok(entry)
-            },
-        )
+            }
+            Ok(entry)
+        })
         .collect();
 
     let mut images = Vec::new();
@@ -457,7 +453,7 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
         let temporary = crate::pipeline::private_temp_dir()?.join(format!(
             "avif-{}-{}.png",
             TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            sha256_file(path)?
+            hash_file(path)?
         ));
         let output = std::process::Command::new(decoder)
             .arg("-d")
@@ -511,48 +507,12 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
     Ok((image, icc, false))
 }
 
-fn format_sha256(digest: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (index, &byte) in digest.iter().enumerate() {
-        out[index * 2] = HEX[(byte >> 4) as usize];
-        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
-    }
-    // SAFETY: HEX only contains ASCII bytes.
-    String::from_utf8(out.to_vec()).expect("hex is valid UTF-8")
-}
-
-fn sha256_reader_with_buf(reader: &mut impl Read, buffer: &mut [u8]) -> Result<String> {
-    let mut hasher = Sha256::new();
-    loop {
-        let read = reader.read(buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format_sha256(&hasher.finalize()))
-}
-
-pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+/// Computes a fast 256-bit cryptographic content hash (BLAKE3, 64 hex chars) of a file.
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
-    let mut buffer = [0u8; 64 * 1024];
-    sha256_reader_with_buf(&mut file, &mut buffer)
-}
-
-struct HashingReader<'a, R> {
-    inner: R,
-    hasher: &'a mut Sha256,
-}
-
-impl<R: Read> Read for HashingReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        if read > 0 {
-            self.hasher.update(&buf[..read]);
-        }
-        Ok(read)
-    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn oriented_dimensions(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
@@ -596,32 +556,10 @@ fn validate_color_type(color_type: ExtendedColorType, path: &Path) -> Result<boo
     ))
 }
 
-fn skip_exact(reader: &mut impl Read, mut count: usize) -> std::io::Result<()> {
-    let mut discard = [0u8; 4096];
-    while count > 0 {
-        let chunk = count.min(discard.len());
-        reader.read_exact(&mut discard[..chunk])?;
-        count -= chunk;
-    }
-    Ok(())
-}
-
-/// Parses JPEG header metadata in a single forward pass while hashing every byte into SHA-256.
-fn inspect_jpeg(
-    path: &Path,
-    relative_path: PathBuf,
-    size_bytes: u64,
-    buffer: &mut [u8],
-) -> Result<InputImage> {
+/// Parses JPEG header metadata only (stopping at SOS without reading compressed pixel data).
+fn inspect_jpeg(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut reader = BufReader::with_capacity(
-        64 * 1024,
-        HashingReader {
-            inner: file,
-            hasher: &mut hasher,
-        },
-    );
+    let mut reader = BufReader::with_capacity(8 * 1024, file);
 
     let mut soi = [0u8; 2];
     reader.read_exact(&mut soi)?;
@@ -701,7 +639,7 @@ fn inspect_jpeg(
                 orientation = parsed;
             }
         } else {
-            skip_exact(&mut reader, payload_len)?;
+            reader.seek_relative(payload_len as i64)?;
         }
     }
 
@@ -712,16 +650,6 @@ fn inspect_jpeg(
         bail!("missing JPEG scan data in {}", path.display());
     }
 
-    // BufReader already read ahead through HashingReader (and hashed those bytes), so draining
-    // the inner HashingReader continues from the exact next unhashed file offset.
-    let mut hashing_file = reader.into_inner();
-    loop {
-        let read = hashing_file.read(buffer)?;
-        if read == 0 {
-            break;
-        }
-    }
-    let sha256 = format_sha256(&hasher.finalize());
     let (width, height) = oriented_dimensions(raw_width, raw_height, orientation);
     Ok(InputImage {
         path: path.to_path_buf(),
@@ -729,7 +657,7 @@ fn inspect_jpeg(
         size_bytes,
         width,
         height,
-        sha256,
+        sha256: String::new(),
         stats: VisualStats::default(),
         chroma,
         has_alpha: false,
@@ -741,11 +669,10 @@ fn inspect_image(
     relative_path: PathBuf,
     size_bytes: u64,
     extension: &str,
-    buffer: &mut [u8],
     avif_decode_lock: &Mutex<()>,
 ) -> Result<InputImage> {
     if matches!(extension, "jpg" | "jpeg") {
-        return inspect_jpeg(path, relative_path, size_bytes, buffer);
+        return inspect_jpeg(path, relative_path, size_bytes);
     }
     if matches!(extension, "tif" | "tiff") && tiff_has_multiple_pages(path) {
         bail!("multi-page TIFF inputs are not supported");
@@ -766,17 +693,13 @@ fn inspect_image(
             let (image, _, _) = decode_source_image(path)?;
             (image.width(), image.height(), image.color().has_alpha())
         };
-        let sha256 = {
-            let mut file = fs::File::open(path)?;
-            sha256_reader_with_buf(&mut file, buffer)?
-        };
         return Ok(InputImage {
             path: path.to_path_buf(),
             relative_path,
             size_bytes,
             width,
             height,
-            sha256,
+            sha256: String::new(),
             stats: VisualStats::default(),
             chroma: None,
             has_alpha,
@@ -802,8 +725,6 @@ fn inspect_image(
     {
         png_source_profile(metadata)?;
     }
-    file.rewind()?;
-    let sha256 = sha256_reader_with_buf(&mut file, buffer)?;
     let (width, height) = oriented_dimensions(raw_width, raw_height, orientation);
     Ok(InputImage {
         path: path.to_path_buf(),
@@ -811,7 +732,7 @@ fn inspect_image(
         size_bytes,
         width,
         height,
-        sha256,
+        sha256: String::new(),
         stats: VisualStats::default(),
         chroma: None,
         has_alpha,
@@ -1024,7 +945,7 @@ fn extract_jpeg_exif_thumbnail(path: &Path) -> Option<Vec<u8>> {
                 return parse_exif_thumbnail(&payload[6..]);
             }
         } else {
-            skip_exact(&mut reader, payload_len).ok()?;
+            reader.seek_relative(payload_len as i64).ok()?;
         }
     }
 }
@@ -1314,6 +1235,29 @@ pub(crate) fn write_decoded_canonical_png(
     Ok((image.width(), image.height()))
 }
 
+fn dedup_key(image: &InputImage) -> Cow<'_, str> {
+    if !image.sha256.is_empty() {
+        Cow::Borrowed(&image.sha256)
+    } else {
+        Cow::Owned(format!(
+            "size:{}:{}",
+            image.size_bytes,
+            image.relative_path.display()
+        ))
+    }
+}
+
+fn populate_missing_hashes(images: &mut [InputImage]) {
+    images.par_iter_mut().for_each(|image| {
+        if image.sha256.is_empty()
+            && image.path.is_file()
+            && let Ok(hash) = hash_file(&image.path)
+        {
+            image.sha256 = hash;
+        }
+    });
+}
+
 pub fn select_benchmark_images(
     images: &[InputImage],
     exhaustive_threshold: usize,
@@ -1321,16 +1265,33 @@ pub fn select_benchmark_images(
     screening_count: usize,
     validation_count: usize,
 ) -> (Vec<InputImage>, Vec<InputImage>, bool) {
-    let measurable: Vec<_> = images
+    let mut measurable: Vec<_> = images
         .iter()
         .filter(|image| image.width >= 8 && image.height >= 8)
         .cloned()
         .collect();
+
+    // Size-bucketed exact deduplication: only hash files whose byte length appears more than once.
+    let mut size_counts: HashMap<u64, usize> = HashMap::new();
+    for image in &measurable {
+        *size_counts.entry(image.size_bytes).or_insert(0) += 1;
+    }
+    measurable.par_iter_mut().for_each(|image| {
+        if size_counts[&image.size_bytes] > 1
+            && image.sha256.is_empty()
+            && image.path.is_file()
+            && let Ok(hash) = hash_file(&image.path)
+        {
+            image.sha256 = hash;
+        }
+    });
+
     let mut remaining = measurable.clone();
-    remaining.sort_by(|left, right| left.sha256.cmp(&right.sha256));
-    remaining.dedup_by(|next, previous| next.sha256 == previous.sha256);
+    remaining.sort_by(|left, right| dedup_key(left).cmp(&dedup_key(right)));
+    remaining.dedup_by(|next, previous| dedup_key(next) == dedup_key(previous));
     if remaining.len() <= exhaustive_threshold {
-        return (measurable.clone(), measurable.clone(), true);
+        populate_missing_hashes(&mut measurable);
+        return (measurable.clone(), measurable, true);
     }
     const SAMPLING_DECODE_BUDGET: u64 = 512 * 1024 * 1024;
     let gate = DecodeMemoryGate::new(SAMPLING_DECODE_BUDGET);
@@ -1346,31 +1307,33 @@ pub fn select_benchmark_images(
         screening_count.min(target_total)
     };
     let validation_target = validation_count.min(target_total.saturating_sub(screening_target));
-    let mut selected: Vec<InputImage> = Vec::new();
-    if let Some(first) = remaining.first().cloned() {
-        selected.push(first);
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(target_total);
+    if !remaining.is_empty() {
+        selected_indices.push(0);
     }
-    while selected.len() < target_total && selected.len() < remaining.len() {
+    while selected_indices.len() < target_total && selected_indices.len() < remaining.len() {
         let mut best_index = 0usize;
         let mut best_distance = -1.0;
         for (index, candidate) in remaining.iter().enumerate() {
-            if selected
-                .iter()
-                .any(|selected_image| selected_image.sha256 == candidate.sha256)
-            {
+            if selected_indices.contains(&index) {
                 continue;
             }
-            let distance = selected
+            let distance = selected_indices
                 .iter()
-                .map(|selected_image| feature_distance(candidate, selected_image))
+                .map(|&selected_index| feature_distance(candidate, &remaining[selected_index]))
                 .fold(f64::INFINITY, f64::min);
             if distance > best_distance {
                 best_distance = distance;
                 best_index = index;
             }
         }
-        selected.push(remaining[best_index].clone());
+        selected_indices.push(best_index);
     }
+    let mut selected: Vec<InputImage> = selected_indices
+        .into_iter()
+        .map(|index| remaining[index].clone())
+        .collect();
+    populate_missing_hashes(&mut selected);
     selected.sort_by(|left, right| left.sha256.cmp(&right.sha256));
     let screening = selected.iter().take(screening_target).cloned().collect();
     let validation = selected
@@ -1896,10 +1859,7 @@ mod tests {
             (inventory.images[0].width, inventory.images[0].height),
             (32, 16)
         );
-        assert_eq!(
-            inventory.images[0].sha256,
-            sha256_file(&raw_jpeg_path).unwrap()
-        );
+        assert!(inventory.images[0].sha256.is_empty());
         assert!(!inventory.images[0].has_alpha);
 
         assert_eq!(
@@ -1910,10 +1870,7 @@ mod tests {
             (inventory.images[1].width, inventory.images[1].height),
             (16, 32)
         );
-        assert_eq!(
-            inventory.images[1].sha256,
-            sha256_file(&rotated_jpeg_path).unwrap()
-        );
+        assert!(inventory.images[1].sha256.is_empty());
 
         assert_eq!(
             inventory.images[2].relative_path,
@@ -1924,10 +1881,51 @@ mod tests {
             (12, 10)
         );
         assert!(inventory.images[2].has_alpha);
-        assert_eq!(
-            inventory.images[2].sha256,
-            sha256_file(&alpha_png_path).unwrap()
-        );
+        assert!(inventory.images[2].sha256.is_empty());
+
+        let (screening, _, exhaustive) = select_benchmark_images(&inventory.images, 10, 10, 10, 10);
+        assert!(exhaustive);
+        assert_eq!(screening[0].sha256, hash_file(&raw_jpeg_path).unwrap());
+        assert_eq!(screening[1].sha256, hash_file(&rotated_jpeg_path).unwrap());
+        assert_eq!(screening[2].sha256, hash_file(&alpha_png_path).unwrap());
+    }
+
+    #[test]
+    fn size_bucketed_lazy_dedup_collapses_exact_duplicates_and_keeps_same_size_distinct_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy_a = directory.path().join("a_copy.png");
+        let copy_b = directory.path().join("b_copy.png");
+        let same_size_diff = directory.path().join("c_same_size_diff.png");
+        let unique_size = directory.path().join("d_unique.png");
+
+        // Use raw uncompressed-like identical-size PNGs (solid colors of 16x16 produce equal sizes).
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([10, 20, 30])))
+            .save(&copy_a)
+            .unwrap();
+        fs::copy(&copy_a, &copy_b).unwrap();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([200, 150, 100])))
+            .save(&same_size_diff)
+            .unwrap();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(24, 24, Rgb([50, 90, 130])))
+            .save(&unique_size)
+            .unwrap();
+
+        let inventory = scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 4);
+        assert!(inventory.images.iter().all(|img| img.sha256.is_empty()));
+
+        // Exhaustive threshold = 2: 3 unique files (copy_a == copy_b collapsed) triggers sampling.
+        let (screening, validation, exhaustive) =
+            select_benchmark_images(&inventory.images, 2, 3, 2, 1);
+        assert!(!exhaustive);
+        assert_eq!(screening.len() + validation.len(), 3);
+        let hashes: std::collections::HashSet<_> = screening
+            .iter()
+            .chain(&validation)
+            .map(|img| img.sha256.as_str())
+            .collect();
+        assert_eq!(hashes.len(), 3);
+        assert!(hashes.iter().all(|h| h.len() == 64));
     }
 
     #[test]

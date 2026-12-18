@@ -325,9 +325,9 @@ fn select_and_prepare_references(
             }
             bail!("no input images are large enough for SSIMULACRA2 (minimum 8x8)");
         }
-        let undecodable =
+        let undecodable_paths =
             prepare_references_into(&screening, &validation, workdir, progress, &mut references)?;
-        if undecodable.is_empty() {
+        if undecodable_paths.is_empty() {
             return Ok(PreparedSamples {
                 screening,
                 validation,
@@ -335,7 +335,7 @@ fn select_and_prepare_references(
                 references,
             });
         }
-        pool.retain(|image| !undecodable.contains(&image.sha256));
+        pool.retain(|image| !undecodable_paths.contains(&image.path));
     }
 }
 
@@ -357,7 +357,7 @@ fn prepare_references_into(
     workdir: &Path,
     progress: &Progress,
     references: &mut HashMap<String, PathBuf>,
-) -> Result<std::collections::HashSet<String>> {
+) -> Result<std::collections::HashSet<PathBuf>> {
     let started = Instant::now();
     let pending: std::collections::HashSet<_> = screening
         .iter()
@@ -374,7 +374,7 @@ fn prepare_references_into(
         if references.contains_key(&image.sha256) || !seen.insert(image.sha256.as_str()) {
             continue;
         }
-        let current_sha256 = crate::input::sha256_file(&image.path)
+        let current_sha256 = crate::input::hash_file(&image.path)
             .with_context(|| format!("hashing source image {}", image.path.display()))?;
         if current_sha256 != image.sha256 {
             bail!(
@@ -392,7 +392,7 @@ fn prepare_references_into(
                     "! skipping undecodable image {}: {error:#}",
                     image.relative_path.display()
                 ));
-                undecodable.insert(image.sha256.clone());
+                undecodable.insert(image.path.clone());
                 bar.inc(1);
                 continue;
             }
@@ -1717,8 +1717,11 @@ mod tests {
         }
         fs::write(&damaged_path, damaged_bytes).unwrap();
 
-        let inventory = crate::input::scan_collection(directory.path()).unwrap();
+        let mut inventory = crate::input::scan_collection(directory.path()).unwrap();
         assert_eq!(inventory.images.len(), 2);
+        for image in &mut inventory.images {
+            image.sha256 = crate::input::hash_file(&image.path).unwrap();
+        }
 
         let references =
             prepare_references(&inventory.images, &[], &workdir, &Progress::off()).unwrap();
@@ -1747,8 +1750,9 @@ mod tests {
         .save(&valid_path)
         .unwrap();
 
-        let inventory = crate::input::scan_collection(directory.path()).unwrap();
+        let mut inventory = crate::input::scan_collection(directory.path()).unwrap();
         assert_eq!(inventory.images.len(), 1);
+        inventory.images[0].sha256 = crate::input::hash_file(&inventory.images[0].path).unwrap();
 
         let error = prepare_references(&inventory.images, &[], &blocked_workdir, &Progress::off())
             .unwrap_err();

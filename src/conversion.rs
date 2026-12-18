@@ -7,7 +7,7 @@ const CONVERSION_TEMPLATE: &str =
 const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}\n  {wide_msg}";
 const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
-use crate::input::{InputImage, UnsupportedFile, scan_collection_with_progress, sha256_file};
+use crate::input::{InputImage, UnsupportedFile, hash_file, scan_collection_with_progress};
 use crate::pipeline::{
     EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
     prepare_intermediate, source_has_orientation_transform,
@@ -255,7 +255,15 @@ pub fn convert_collection(
     );
     let conversion_started = Instant::now();
     let (mut resumed, mut converted_count, mut fallback_count, mut reported_decile) = (0, 0, 0, 0);
+    let mut source_hashes = Vec::with_capacity(inventory.images.len());
     for image in &inventory.images {
+        let mut image = image.clone();
+        if image.sha256.is_empty() {
+            image.sha256 = hash_file(&image.path)
+                .with_context(|| format!("hashing source image {}", image.path.display()))?;
+        }
+        source_hashes.push((image.path.clone(), image.sha256.clone()));
+        let image = &image;
         if progress.is_detailed() {
             photos.set_message(format!(
                 "converted {converted_count} · fallback {fallback_count} · {}",
@@ -267,7 +275,7 @@ pub fn convert_collection(
         if let Some(entry) = state.entries.get(&key)
             && entry.source_sha256 == image.sha256
             && entry.output.is_file()
-            && sha256_file(&entry.output).is_ok_and(|hash| {
+            && hash_file(&entry.output).is_ok_and(|hash| {
                 hash != entry.output_sha256
                     && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
             })
@@ -280,7 +288,7 @@ pub fn convert_collection(
         let converted = if let Some(entry) = state.entries.get(&key).cloned()
             && entry.source_sha256 == image.sha256
             && entry.output.is_file()
-            && sha256_file(&entry.output).is_ok_and(|hash| hash == entry.output_sha256)
+            && hash_file(&entry.output).is_ok_and(|hash| hash == entry.output_sha256)
         {
             is_resumed = true;
             resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
@@ -314,7 +322,7 @@ pub fn convert_collection(
                         previous_output_sha256: conversion
                             .output
                             .is_file()
-                            .then(|| sha256_file(&conversion.output).ok())
+                            .then(|| hash_file(&conversion.output).ok())
                             .flatten(),
                     },
                 );
@@ -392,7 +400,7 @@ pub fn convert_collection(
             } else {
                 copy_file_preserving_times(&sidecar.path, &staging)?;
             }
-            let artifact = replacement_artifact(&mut state, target.clone(), sha256_file(&staging)?);
+            let artifact = replacement_artifact(&mut state, target.clone(), hash_file(&staging)?);
             state.copied_sidecars.push(artifact);
             write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&staging, &target)?;
@@ -427,7 +435,7 @@ pub fn convert_collection(
             } else {
                 copy_file_preserving_times(&file.path, &staging)?;
             }
-            let artifact = replacement_artifact(&mut state, target.clone(), sha256_file(&staging)?);
+            let artifact = replacement_artifact(&mut state, target.clone(), hash_file(&staging)?);
             state.copied_unsupported.push(artifact);
             write_conversion_state(&state_path, &state)?;
             copy_file_preserving_times(&staging, &target)?;
@@ -466,10 +474,9 @@ pub fn convert_collection(
         .retain(|artifact| expected_output_keys.contains(&canonical_path_key(&artifact.path)));
     write_conversion_state(&state_path, &state)?;
     let unexpected_output_files = unexpected_files(output_root, &expected_outputs)?;
-    let source_hashes_stable = inventory
-        .images
+    let source_hashes_stable = source_hashes
         .iter()
-        .all(|image| sha256_file(&image.path).is_ok_and(|hash| hash == image.sha256));
+        .all(|(path, expected)| hash_file(path).is_ok_and(|hash| hash == *expected));
     Ok(ConversionReport {
         input_root: input_root.to_path_buf(),
         output_root: output_root.to_path_buf(),
@@ -506,7 +513,7 @@ fn replacement_artifact(
 ) -> TrackedArtifact {
     let previous_sha256 = path
         .is_file()
-        .then(|| sha256_file(&path).ok())
+        .then(|| hash_file(&path).ok())
         .flatten()
         .filter(|hash| hash != &sha256);
     remove_state_records_for_path(state, &path);
@@ -536,7 +543,7 @@ fn validate_entry_output_unmodified(entry: &ConversionStateEntry) -> Result<()> 
     if !entry.output.is_file() {
         return Ok(());
     }
-    let hash = sha256_file(&entry.output)?;
+    let hash = hash_file(&entry.output)?;
     if hash != entry.output_sha256 && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
     {
         bail!(
@@ -551,7 +558,7 @@ fn validate_tracked_artifact_unmodified(artifact: &TrackedArtifact) -> Result<()
     if !artifact.path.is_file() {
         return Ok(());
     }
-    let hash = sha256_file(&artifact.path)?;
+    let hash = hash_file(&artifact.path)?;
     if hash != artifact.sha256 && artifact.previous_sha256.as_deref() != Some(hash.as_str()) {
         bail!(
             "refusing to overwrite modified conversion artifact {}",
@@ -811,7 +818,7 @@ fn convert_one(
         metadata_warnings,
         verification,
     };
-    let output_sha256 = sha256_file(&staged_output)?;
+    let output_sha256 = hash_file(&staged_output)?;
     before_publish(&conversion, &output_sha256)?;
     if fs::rename(&staged_output, &output_path).is_err() {
         copy_file_preserving_times(&staged_output, &output_path)?;
@@ -1808,9 +1815,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("copy.bin");
         fs::write(&path, b"old").unwrap();
-        let old_hash = sha256_file(&path).unwrap();
+        let old_hash = hash_file(&path).unwrap();
         fs::write(&path, b"new").unwrap();
-        let new_hash = sha256_file(&path).unwrap();
+        let new_hash = hash_file(&path).unwrap();
         fs::write(&path, b"old").unwrap();
         let artifact = TrackedArtifact {
             path: path.clone(),
