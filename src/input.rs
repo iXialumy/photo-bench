@@ -697,15 +697,6 @@ fn inspect_jpeg(
             {
                 orientation = parsed;
             }
-        } else if marker == 0xee && payload_len >= 12 {
-            let mut payload = vec![0u8; payload_len];
-            reader.read_exact(&mut payload)?;
-            if payload.starts_with(b"Adobe") && matches!(payload[11], 0 | 2) {
-                bail!(
-                    "CMYK image inputs are not supported because their color conversion is not color-managed: {}",
-                    path.display()
-                );
-            }
         } else {
             skip_exact(&mut reader, payload_len)?;
         }
@@ -1897,5 +1888,31 @@ mod tests {
                 .chain(&validation)
                 .all(|img| img.stats.brightness > 0.0)
         );
+    }
+
+    #[test]
+    fn rgb_jpeg_with_adobe_app14_transform_zero_is_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("plain.jpg");
+        let rgb_adobe = directory.path().join("rgb_adobe.jpg");
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([60, 120, 180])))
+            .save(&plain)
+            .unwrap();
+        let raw = fs::read(&plain).unwrap();
+        let _ = fs::remove_file(&plain);
+
+        // Adobe APP14 segment with transform=0 (RGB for 3-component JPEGs, CMYK only for 4-component).
+        let mut app14 = vec![0xff, 0xee, 0x00, 0x0e];
+        app14.extend_from_slice(b"Adobe");
+        app14.extend_from_slice(&[0, 100, 0, 0, 0, 0, 0]);
+        let mut patched = Vec::new();
+        patched.extend_from_slice(&raw[..2]);
+        patched.extend_from_slice(&app14);
+        patched.extend_from_slice(&raw[2..]);
+        fs::write(&rgb_adobe, patched).unwrap();
+
+        let inventory = scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 1);
+        assert!(inventory.unsupported.is_empty());
     }
 }
