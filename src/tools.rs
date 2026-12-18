@@ -4,10 +4,38 @@ use anyhow::{Context, Result, bail};
 use indicatif::ProgressBar;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolPaths {
+    paths: HashMap<String, PathBuf>,
+}
+
+impl ToolPaths {
+    pub fn from_statuses(statuses: &[ToolStatus]) -> Self {
+        Self {
+            paths: statuses
+                .iter()
+                .filter_map(|status| status.path.clone().map(|path| (status.name.clone(), path)))
+                .collect(),
+        }
+    }
+
+    pub fn from_map(paths: HashMap<String, PathBuf>) -> Self {
+        Self { paths }
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Path> {
+        self.paths
+            .get(name)
+            .map(PathBuf::as_path)
+            .ok_or_else(|| anyhow::anyhow!("required tool `{name}` is missing"))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolSource {
