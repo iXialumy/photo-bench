@@ -1,17 +1,22 @@
 use crate::progress::{Progress, format_duration};
 use anyhow::{Context, Result, bail};
+use image::metadata::Orientation;
 use image::{
-    DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
+    DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader,
 };
 use moxcms::{
     Chromaticity, CicpColorPrimaries, CicpProfile, ColorPrimaries, ColorProfile, Layout,
     MatrixCoefficients, TransferCharacteristics, TransformOptions, XyY, curve_from_gamma,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use walkdir::WalkDir;
 
@@ -20,13 +25,23 @@ const SCAN_TEMPLATE: &str =
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "tif", "tiff"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VisualStats {
     pub brightness: f64,
     pub contrast: f64,
     pub edge_density: f64,
     pub colorfulness: f64,
     pub entropy: f64,
+}
+
+impl VisualStats {
+    fn is_unset(&self) -> bool {
+        self.brightness == 0.0
+            && self.contrast == 0.0
+            && self.edge_density == 0.0
+            && self.colorfulness == 0.0
+            && self.entropy == 0.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,73 +92,117 @@ pub fn scan_collection_with_progress(
     }
     let started = Instant::now();
     let discovery = progress.spinner("discovering files...");
-    let mut images = Vec::new();
-    let mut unsupported = Vec::new();
-    let mut sidecars = Vec::new();
-    let mut paths = Vec::new();
+    let has_exclusions = !excluded_roots.is_empty();
+    let mut entries = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         if entry.file_type().is_file() {
             let path = entry.path();
-            if path.canonicalize().ok().is_some_and(|canonical| {
-                excluded_roots
-                    .iter()
-                    .any(|excluded| canonical.starts_with(excluded))
-            }) {
+            if has_exclusions
+                && path.canonicalize().ok().is_some_and(|canonical| {
+                    excluded_roots
+                        .iter()
+                        .any(|excluded| canonical.starts_with(excluded))
+                })
+            {
                 continue;
             }
-            paths.push(path.to_path_buf());
-            if paths.len() % 64 == 0 {
-                discovery.set_message(format!("discovering files ({})...", paths.len()));
+            let size_bytes = entry.metadata()?.len();
+            entries.push((path.to_path_buf(), size_bytes));
+            if entries.len() % 64 == 0 {
+                discovery.set_message(format!("discovering files ({})...", entries.len()));
             }
         }
     }
     discovery.finish_and_clear();
-    paths.sort();
-    let total_files = paths.len() as u64;
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let total_files = entries.len() as u64;
     let bar = progress.bar(total_files, SCAN_TEMPLATE);
-    let mut reported_decile = 0u64;
-    for (index, path) in paths.into_iter().enumerate() {
-        let relative_path = path.strip_prefix(root)?.to_path_buf();
-        let size_bytes = fs::metadata(&path)?.len();
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
-            match inspect_image(&path, relative_path.clone(), size_bytes) {
-                Ok(image) => images.push(image),
-                Err(_error) => unsupported.push(UnsupportedFile {
-                    path: path.clone(),
-                    relative_path,
-                    size_bytes,
-                }),
-            }
-        } else if extension == "xmp" {
-            sidecars.push(UnsupportedFile {
-                path,
-                relative_path,
-                size_bytes,
-            });
-        } else {
-            unsupported.push(UnsupportedFile {
-                path,
-                relative_path,
-                size_bytes,
-            });
-        }
-        bar.inc(1);
-        if total_files > 0 && progress.shows_lines_only() {
-            let done = (index + 1) as u64;
-            let decile = done * 10 / total_files;
-            if decile > reported_decile {
-                reported_decile = decile;
-                progress.log(format!(
-                    "scanning {}%  {done}/{total_files} files",
-                    decile * 10
-                ));
-            }
+    let completed = AtomicU64::new(0);
+    let reported_decile = AtomicU64::new(0);
+    let lines_only = total_files > 0 && progress.shows_lines_only();
+
+    enum ScannedEntry {
+        Image(InputImage),
+        Sidecar(UnsupportedFile),
+        Unsupported(UnsupportedFile),
+    }
+
+    let scanned: Vec<Result<ScannedEntry>> = entries
+        .into_par_iter()
+        .map_init(
+            || vec![0u8; 64 * 1024],
+            |buffer, (path, size_bytes)| {
+                let relative_path = path.strip_prefix(root)?.to_path_buf();
+                let extension = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let entry = if SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+                    match inspect_image(
+                        &path,
+                        relative_path.clone(),
+                        size_bytes,
+                        &extension,
+                        buffer,
+                    ) {
+                        Ok(image) => ScannedEntry::Image(image),
+                        Err(_error) => ScannedEntry::Unsupported(UnsupportedFile {
+                            path,
+                            relative_path,
+                            size_bytes,
+                        }),
+                    }
+                } else if extension == "xmp" {
+                    ScannedEntry::Sidecar(UnsupportedFile {
+                        path,
+                        relative_path,
+                        size_bytes,
+                    })
+                } else {
+                    ScannedEntry::Unsupported(UnsupportedFile {
+                        path,
+                        relative_path,
+                        size_bytes,
+                    })
+                };
+                bar.inc(1);
+                if lines_only {
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    let decile = done * 10 / total_files;
+                    let mut previous = reported_decile.load(Ordering::Relaxed);
+                    while decile > previous {
+                        match reported_decile.compare_exchange_weak(
+                            previous,
+                            decile,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => {
+                                progress.log(format!(
+                                    "scanning {}%  {done}/{total_files} files",
+                                    decile * 10
+                                ));
+                                break;
+                            }
+                            Err(actual) => previous = actual,
+                        }
+                    }
+                }
+                Ok(entry)
+            },
+        )
+        .collect();
+
+    let mut images = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut sidecars = Vec::new();
+    for entry in scanned {
+        match entry? {
+            ScannedEntry::Image(image) => images.push(image),
+            ScannedEntry::Sidecar(file) => sidecars.push(file),
+            ScannedEntry::Unsupported(file) => unsupported.push(file),
         }
     }
     bar.finish_and_clear();
@@ -449,32 +508,251 @@ pub(crate) fn decode_source_image(path: &Path) -> Result<(DynamicImage, Option<V
     Ok((image, icc, false))
 }
 
-pub(crate) fn sha256_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
+fn format_sha256(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (index, &byte) in digest.iter().enumerate() {
+        out[index * 2] = HEX[(byte >> 4) as usize];
+        out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    // SAFETY: HEX only contains ASCII bytes.
+    String::from_utf8(out.to_vec()).expect("hex is valid UTF-8")
+}
+
+fn sha256_reader_with_buf(reader: &mut impl Read, buffer: &mut [u8]) -> Result<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(buffer)?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(format_sha256(&hasher.finalize()))
 }
 
-fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result<InputImage> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if matches!(extension.as_str(), "tif" | "tiff") && tiff_has_multiple_pages(path) {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    sha256_reader_with_buf(&mut file, &mut buffer)
+}
+
+struct HashingReader<'a, R> {
+    inner: R,
+    hasher: &'a mut Sha256,
+}
+
+impl<R: Read> Read for HashingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.hasher.update(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+fn oriented_dimensions(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
+}
+
+fn validate_color_type(color_type: ExtendedColorType, path: &Path) -> Result<bool> {
+    if matches!(
+        color_type,
+        ExtendedColorType::Cmyk8 | ExtendedColorType::Cmyk16
+    ) {
+        bail!(
+            "CMYK image inputs are not supported because their color conversion is not color-managed: {}",
+            path.display()
+        );
+    }
+    if matches!(
+        color_type,
+        ExtendedColorType::Rgb32F | ExtendedColorType::Rgba32F
+    ) {
+        bail!("floating-point image inputs are not supported");
+    }
+    Ok(matches!(
+        color_type,
+        ExtendedColorType::La1
+            | ExtendedColorType::La2
+            | ExtendedColorType::La4
+            | ExtendedColorType::La8
+            | ExtendedColorType::La16
+            | ExtendedColorType::Rgba1
+            | ExtendedColorType::Rgba2
+            | ExtendedColorType::Rgba4
+            | ExtendedColorType::Rgba8
+            | ExtendedColorType::Rgba16
+    ))
+}
+
+fn skip_exact(reader: &mut impl Read, mut count: usize) -> std::io::Result<()> {
+    let mut discard = [0u8; 4096];
+    while count > 0 {
+        let chunk = count.min(discard.len());
+        reader.read_exact(&mut discard[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
+/// Parses JPEG header metadata in a single forward pass while hashing every byte into SHA-256.
+fn inspect_jpeg(
+    path: &Path,
+    relative_path: PathBuf,
+    size_bytes: u64,
+    buffer: &mut [u8],
+) -> Result<InputImage> {
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        HashingReader {
+            inner: file,
+            hasher: &mut hasher,
+        },
+    );
+
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi)?;
+    if soi != [0xff, 0xd8] {
+        bail!("not a valid JPEG file: {}", path.display());
+    }
+
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut chroma: Option<String> = None;
+    let mut orientation = Orientation::NoTransforms;
+    let mut saw_sos = false;
+
+    loop {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte)?;
+        if byte[0] != 0xff {
+            continue;
+        }
+        let mut marker = 0xff;
+        while marker == 0xff {
+            reader.read_exact(&mut byte)?;
+            marker = byte[0];
+        }
+        if marker == 0x00 || marker == 0x01 || matches!(marker, 0xd0..=0xd7) || marker == 0xd8 {
+            continue;
+        }
+        if marker == 0xd9 {
+            break;
+        }
+        let mut len_bytes = [0u8; 2];
+        reader.read_exact(&mut len_bytes)?;
+        let length = u16::from_be_bytes(len_bytes) as usize;
+        if length < 2 {
+            bail!("invalid JPEG marker length in {}", path.display());
+        }
+        let payload_len = length - 2;
+        if marker == 0xda {
+            saw_sos = true;
+            break;
+        }
+        if matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        ) {
+            if payload_len < 6 {
+                bail!("truncated JPEG SOF segment in {}", path.display());
+            }
+            let mut sof = vec![0u8; payload_len];
+            reader.read_exact(&mut sof)?;
+            let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+            let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+            let components = sof[5];
+            if width == 0 || height == 0 {
+                bail!("zero JPEG dimensions in {}", path.display());
+            }
+            if components == 4 {
+                bail!(
+                    "CMYK image inputs are not supported because their color conversion is not color-managed: {}",
+                    path.display()
+                );
+            }
+            dimensions = Some((width, height));
+            if components >= 3 && sof.len() >= 8 {
+                chroma = Some(match sof[7] {
+                    0x11 => "4:4:4".to_string(),
+                    0x21 => "4:2:2".to_string(),
+                    0x22 => "4:2:0".to_string(),
+                    _ => "unknown".to_string(),
+                });
+            }
+        } else if marker == 0xe1 && payload_len >= 6 && orientation == Orientation::NoTransforms {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            if payload.starts_with(b"Exif\0\0")
+                && let Some(parsed) = Orientation::from_exif_chunk(&payload[6..])
+            {
+                orientation = parsed;
+            }
+        } else if marker == 0xee && payload_len >= 12 {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            if payload.starts_with(b"Adobe") && matches!(payload[11], 0 | 2) {
+                bail!(
+                    "CMYK image inputs are not supported because their color conversion is not color-managed: {}",
+                    path.display()
+                );
+            }
+        } else {
+            skip_exact(&mut reader, payload_len)?;
+        }
+    }
+
+    let Some((raw_width, raw_height)) = dimensions else {
+        bail!("missing JPEG frame header in {}", path.display());
+    };
+    if !saw_sos {
+        bail!("missing JPEG scan data in {}", path.display());
+    }
+
+    // BufReader already read ahead through HashingReader (and hashed those bytes), so draining
+    // the inner HashingReader continues from the exact next unhashed file offset.
+    let mut hashing_file = reader.into_inner();
+    loop {
+        let read = hashing_file.read(buffer)?;
+        if read == 0 {
+            break;
+        }
+    }
+    let sha256 = format_sha256(&hasher.finalize());
+    let (width, height) = oriented_dimensions(raw_width, raw_height, orientation);
+    Ok(InputImage {
+        path: path.to_path_buf(),
+        relative_path,
+        size_bytes,
+        width,
+        height,
+        sha256,
+        stats: VisualStats::default(),
+        chroma,
+        has_alpha: false,
+    })
+}
+
+fn inspect_image(
+    path: &Path,
+    relative_path: PathBuf,
+    size_bytes: u64,
+    extension: &str,
+    buffer: &mut [u8],
+) -> Result<InputImage> {
+    if matches!(extension, "jpg" | "jpeg") {
+        return inspect_jpeg(path, relative_path, size_bytes, buffer);
+    }
+    if matches!(extension, "tif" | "tiff") && tiff_has_multiple_pages(path) {
         bail!("multi-page TIFF inputs are not supported");
     }
     if extension == "png" && png_is_animated(path) {
@@ -483,19 +761,50 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
     if extension == "webp" && webp_is_animated(path) {
         bail!("animated WebP inputs are not supported");
     }
-    if extension == "avif" && avif_is_animated(path) {
-        bail!("animated AVIF inputs are not supported");
+    if extension == "avif" {
+        if avif_is_animated(path) {
+            bail!("animated AVIF inputs are not supported");
+        }
+        let (image, _, _) = decode_source_image(path)?;
+        let sha256 = {
+            let mut file = fs::File::open(path)?;
+            sha256_reader_with_buf(&mut file, buffer)?
+        };
+        return Ok(InputImage {
+            path: path.to_path_buf(),
+            relative_path,
+            size_bytes,
+            width: image.width(),
+            height: image.height(),
+            sha256,
+            stats: VisualStats::default(),
+            chroma: None,
+            has_alpha: image.color().has_alpha(),
+        });
     }
-    let (image, _, _) = decode_source_image(path)?;
-    if matches!(
-        image.color(),
-        image::ColorType::Rgb32F | image::ColorType::Rgba32F
-    ) {
-        bail!("floating-point image inputs are not supported");
+
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let format = ImageFormat::from_extension(extension)
+        .with_context(|| format!("unsupported extension for {}", path.display()))?;
+    let (raw_width, raw_height, color_type, orientation) = {
+        let mut decoder = ImageReader::with_format(BufReader::new(&mut file), format)
+            .into_decoder()
+            .with_context(|| format!("reading header of {}", path.display()))?;
+        let dims = decoder.dimensions();
+        let color_type = decoder.original_color_type();
+        let orientation = decoder.orientation()?;
+        (dims.0, dims.1, color_type, orientation)
+    };
+    let has_alpha = validate_color_type(color_type, path)?;
+    if extension == "png"
+        && let Some(metadata) = png_color_metadata(path)?
+        && metadata.requires_normalization()
+    {
+        png_source_profile(metadata)?;
     }
-    let (width, height) = (image.width(), image.height());
-    let stats = visual_stats(&image);
-    let sha256 = sha256_file(path)?;
+    file.rewind()?;
+    let sha256 = sha256_reader_with_buf(&mut file, buffer)?;
+    let (width, height) = oriented_dimensions(raw_width, raw_height, orientation);
     Ok(InputImage {
         path: path.to_path_buf(),
         relative_path,
@@ -503,41 +812,36 @@ fn inspect_image(path: &Path, relative_path: PathBuf, size_bytes: u64) -> Result
         width,
         height,
         sha256,
-        stats,
-        chroma: detect_jpeg_chroma(path),
-        has_alpha: image.color().has_alpha(),
+        stats: VisualStats::default(),
+        chroma: None,
+        has_alpha,
     })
 }
 
 fn webp_is_animated(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err() || &header[..4] != b"RIFF" || &header[8..12] != b"WEBP"
+    {
         return false;
     }
-    let mut index = 12usize;
-    while let Some(kind_end) = index.checked_add(4).filter(|end| *end <= bytes.len()) {
-        if &bytes[index..kind_end] == b"ANIM" {
+    let mut chunk_header = [0u8; 8];
+    while file.read_exact(&mut chunk_header).is_ok() {
+        if &chunk_header[..4] == b"ANIM" {
             return true;
         }
-        let Some(length_end) = kind_end.checked_add(4).filter(|end| *end <= bytes.len()) else {
+        let length = u32::from_le_bytes(chunk_header[4..8].try_into().unwrap()) as i64;
+        let skip = length + (length & 1);
+        if file.seek(SeekFrom::Current(skip)).is_err() {
             return false;
-        };
-        let length = u32::from_le_bytes(bytes[kind_end..length_end].try_into().unwrap()) as usize;
-        let Some(next) = length_end
-            .checked_add(length)
-            .and_then(|position| position.checked_add(length % 2))
-        else {
-            return false;
-        };
-        index = next;
+        }
     }
     false
 }
 
 pub fn avif_is_animated(path: &Path) -> bool {
-    use std::io::Read;
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
@@ -566,93 +870,92 @@ pub fn avif_is_animated(path: &Path) -> bool {
 }
 
 fn png_is_animated(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    let mut sig = [0u8; 8];
+    if file.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
         return false;
     }
-    let mut index = 8usize;
-    while let Some(length_end) = index.checked_add(4).filter(|end| *end <= bytes.len()) {
-        let length = u32::from_be_bytes(bytes[index..length_end].try_into().unwrap()) as usize;
-        let Some(kind_end) = length_end.checked_add(4).filter(|end| *end <= bytes.len()) else {
-            return false;
-        };
-        match &bytes[length_end..kind_end] {
+    let mut chunk_header = [0u8; 8];
+    while file.read_exact(&mut chunk_header).is_ok() {
+        let length = u32::from_be_bytes(chunk_header[..4].try_into().unwrap()) as i64;
+        match &chunk_header[4..8] {
             b"acTL" => return true,
             b"IDAT" => return false,
             _ => {}
         }
-        let Some(next) = kind_end
-            .checked_add(length)
-            .and_then(|position| position.checked_add(4))
-        else {
+        if file.seek(SeekFrom::Current(length + 4)).is_err() {
             return false;
-        };
-        index = next;
+        }
     }
     false
 }
 
 fn tiff_has_multiple_pages(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if bytes.len() < 8 {
+    let mut header = [0u8; 16];
+    let read = file.read(&mut header).unwrap_or(0);
+    if read < 8 {
         return false;
     }
-    let little = match &bytes[..2] {
+    let little = match &header[..2] {
         b"II" => true,
         b"MM" => false,
         _ => return false,
     };
-    let u16_at = |offset: u64| -> Option<u16> {
-        let offset = usize::try_from(offset).ok()?;
-        let end = offset.checked_add(2)?;
-        let bytes = bytes.get(offset..end)?;
-        Some(if little {
-            u16::from_le_bytes([bytes[0], bytes[1]])
+    let u16_from = |bytes: [u8; 2]| {
+        if little {
+            u16::from_le_bytes(bytes)
         } else {
-            u16::from_be_bytes([bytes[0], bytes[1]])
-        })
+            u16::from_be_bytes(bytes)
+        }
     };
-    let u32_at = |offset: u64| -> Option<u32> {
-        let offset = usize::try_from(offset).ok()?;
-        let end = offset.checked_add(4)?;
-        let bytes = bytes.get(offset..end)?;
-        Some(if little {
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    let u32_from = |bytes: [u8; 4]| {
+        if little {
+            u32::from_le_bytes(bytes)
         } else {
-            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        })
+            u32::from_be_bytes(bytes)
+        }
     };
-    let u64_at = |offset: u64| -> Option<u64> {
-        let offset = usize::try_from(offset).ok()?;
-        let end = offset.checked_add(8)?;
-        let bytes = bytes.get(offset..end)?;
-        Some(if little {
-            u64::from_le_bytes(bytes.try_into().ok()?)
+    let u64_from = |bytes: [u8; 8]| {
+        if little {
+            u64::from_le_bytes(bytes)
         } else {
-            u64::from_be_bytes(bytes.try_into().ok()?)
-        })
+            u64::from_be_bytes(bytes)
+        }
     };
-    let magic = u16_at(2);
+    let magic = u16_from([header[2], header[3]]);
     let (mut offset, big) = match magic {
-        Some(42) => (u64::from(u32_at(4).unwrap_or(0)), false),
-        Some(43) if u16_at(4) == Some(8) => (u64_at(8).unwrap_or(0), true),
+        42 => (
+            u64::from(u32_from([header[4], header[5], header[6], header[7]])),
+            false,
+        ),
+        43 if read >= 16 && u16_from([header[4], header[5]]) == 8 => {
+            (u64_from(header[8..16].try_into().unwrap()), true)
+        }
         _ => return false,
     };
     let mut pages = 0;
     while offset != 0 && pages < 2 {
-        let (count, entry_size) = if big {
-            (u64_at(offset), 20_u64)
-        } else {
-            (u16_at(offset).map(u64::from), 12_u64)
-        };
-        let Some(count) = count else {
+        if file.seek(SeekFrom::Start(offset)).is_err() {
             return false;
+        }
+        let (count, entry_size, count_size) = if big {
+            let mut bytes = [0u8; 8];
+            if file.read_exact(&mut bytes).is_err() {
+                return false;
+            }
+            (u64_from(bytes), 20_u64, 8_u64)
+        } else {
+            let mut bytes = [0u8; 2];
+            if file.read_exact(&mut bytes).is_err() {
+                return false;
+            }
+            (u64::from(u16_from(bytes)), 12_u64, 2_u64)
         };
-        let count_size = if big { 8 } else { 2 };
         let Some(next_offset_position) = offset.checked_add(count_size).and_then(|position| {
             count
                 .checked_mul(entry_size)
@@ -660,119 +963,237 @@ fn tiff_has_multiple_pages(path: &Path) -> bool {
         }) else {
             return false;
         };
+        if file.seek(SeekFrom::Start(next_offset_position)).is_err() {
+            return false;
+        }
         offset = if big {
-            u64_at(next_offset_position).unwrap_or(0)
+            let mut bytes = [0u8; 8];
+            if file.read_exact(&mut bytes).is_err() {
+                0
+            } else {
+                u64_from(bytes)
+            }
         } else {
-            u64::from(u32_at(next_offset_position).unwrap_or(0))
+            let mut bytes = [0u8; 4];
+            if file.read_exact(&mut bytes).is_err() {
+                0
+            } else {
+                u64::from(u32_from(bytes))
+            }
         };
         pages += 1;
     }
     pages >= 2
 }
 
-fn detect_jpeg_chroma(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg") {
+fn extract_jpeg_exif_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path).ok()?);
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != [0xff, 0xd8] {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    // Baseline JPEG frame headers carry per-component sampling factors. This small parser only
-    // recognizes common 1x1, 2x1, and 2x2 luminance sampling and otherwise leaves chroma unknown.
-    let mut index = 2;
-    while index + 9 < bytes.len() {
-        if bytes[index] != 0xff {
-            index += 1;
+    loop {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).ok()?;
+        if byte[0] != 0xff {
             continue;
         }
-        let marker = bytes[index + 1];
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
-            if index + 10 > bytes.len() || length < 8 {
-                return None;
-            }
-            let components = bytes[index + 9];
-            if components >= 3 {
-                let sampling = bytes[index + 11];
-                return Some(match sampling {
-                    0x11 => "4:4:4".to_string(),
-                    0x21 => "4:2:2".to_string(),
-                    0x22 => "4:2:0".to_string(),
-                    _ => "unknown".to_string(),
-                });
-            }
+        let mut marker = 0xff;
+        while marker == 0xff {
+            reader.read_exact(&mut byte).ok()?;
+            marker = byte[0];
+        }
+        if marker == 0xda || marker == 0xd9 {
             return None;
         }
-        if marker == 0xd8 || marker == 0x01 || matches!(marker, 0xd0..=0xd7) {
-            index += 2;
+        if marker == 0x00 || marker == 0x01 || matches!(marker, 0xd0..=0xd7) || marker == 0xd8 {
+            continue;
+        }
+        let mut len_bytes = [0u8; 2];
+        reader.read_exact(&mut len_bytes).ok()?;
+        let length = u16::from_be_bytes(len_bytes) as usize;
+        if length < 2 {
+            return None;
+        }
+        let payload_len = length - 2;
+        if marker == 0xe1 && payload_len > 14 {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload).ok()?;
+            if payload.starts_with(b"Exif\0\0") {
+                return parse_exif_thumbnail(&payload[6..]);
+            }
         } else {
-            if index + 4 > bytes.len() {
-                return None;
-            }
-            let length = u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]) as usize;
-            if length < 2 {
-                return None;
-            }
-            index += 2 + length;
+            skip_exact(&mut reader, payload_len).ok()?;
         }
     }
-    None
+}
+
+fn parse_exif_thumbnail(tiff: &[u8]) -> Option<Vec<u8>> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |offset: usize| -> Option<u16> {
+        let b = tiff.get(offset..offset.checked_add(2)?)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let b = tiff.get(offset..offset.checked_add(4)?)?;
+        Some(if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd0 = u32_at(4)? as usize;
+    let ifd0_count = u16_at(ifd0)? as usize;
+    let ifd1 = u32_at(
+        ifd0.checked_add(2)?
+            .checked_add(ifd0_count.checked_mul(12)?)?,
+    )? as usize;
+    if ifd1 == 0 {
+        return None;
+    }
+    let ifd1_count = u16_at(ifd1)? as usize;
+    let mut thumb_offset: Option<usize> = None;
+    let mut thumb_len: Option<usize> = None;
+    for index in 0..ifd1_count {
+        let entry = ifd1.checked_add(2)?.checked_add(index.checked_mul(12)?)?;
+        let tag = u16_at(entry)?;
+        let field_type = u16_at(entry + 2)?;
+        let value = match field_type {
+            3 => u32::from(u16_at(entry + 8)?),
+            4 => u32_at(entry + 8)?,
+            _ => continue,
+        } as usize;
+        match tag {
+            0x0201 => thumb_offset = Some(value),
+            0x0202 => thumb_len = Some(value),
+            _ => {}
+        }
+    }
+    let start = thumb_offset?;
+    let end = start.checked_add(thumb_len?)?;
+    let slice = tiff.get(start..end)?;
+    if slice.starts_with(&[0xff, 0xd8]) {
+        Some(slice.to_vec())
+    } else {
+        None
+    }
+}
+
+fn compute_visual_stats_for_path(path: &Path) -> VisualStats {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(extension.as_str(), "jpg" | "jpeg")
+        && let Some(thumbnail) = extract_jpeg_exif_thumbnail(path)
+        && let Ok(image) =
+            ImageReader::with_format(Cursor::new(thumbnail), ImageFormat::Jpeg).decode()
+        && image.width() >= 16
+        && image.height() >= 16
+    {
+        return visual_stats(&image);
+    }
+    match decode_source_image(path) {
+        Ok((image, _, _)) => visual_stats(&image),
+        Err(_) => VisualStats::default(),
+    }
 }
 
 pub fn visual_stats(image: &DynamicImage) -> VisualStats {
-    let rgb = image.to_rgb8();
-    let mut count = 0.0;
-    let mut sum = 0.0;
-    let mut sum_sq = 0.0;
-    let mut rg_sum = 0.0;
-    let mut yb_sum = 0.0;
+    let owned;
+    let (raw, width, height, channels): (&[u8], usize, usize, usize) = match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            (rgb.as_raw(), rgb.width() as usize, rgb.height() as usize, 3)
+        }
+        DynamicImage::ImageRgba8(rgba) => (
+            rgba.as_raw(),
+            rgba.width() as usize,
+            rgba.height() as usize,
+            4,
+        ),
+        _ => {
+            owned = image.to_rgb8();
+            (
+                owned.as_raw(),
+                owned.width() as usize,
+                owned.height() as usize,
+                3,
+            )
+        }
+    };
+    let pixels = width.saturating_mul(height);
+    if pixels == 0 {
+        return VisualStats::default();
+    }
+    // Sample up to ~262K pixels (exact stride=1 for <=512x512) so large photos stay fast.
+    let step = if pixels > 262_144 {
+        ((pixels as f64 / 262_144.0).sqrt().ceil() as usize).max(1)
+    } else {
+        1
+    };
+    let sampled_width = width.div_ceil(step);
+    let mut prev_row = vec![0u8; sampled_width];
+    let mut count = 0u64;
+    let mut sum = 0u64;
+    let mut sum_sq = 0u64;
+    let mut rg_sum = 0i64;
+    let mut yb_sum_2x = 0i64;
     let mut histogram = [0usize; 256];
-    for pixel in rgb.pixels() {
-        let [red, green, blue] = pixel.0;
-        let luma = 0.2126 * f64::from(red) + 0.7152 * f64::from(green) + 0.0722 * f64::from(blue);
-        sum += luma;
-        sum_sq += luma * luma;
-        count += 1.0;
-        histogram[luma.round().clamp(0.0, 255.0) as usize] += 1;
-        rg_sum += f64::from(red) - f64::from(green);
-        yb_sum += 0.5 * (f64::from(red) + f64::from(green)) - f64::from(blue);
-    }
-    if count == 0.0 {
-        return VisualStats {
-            brightness: 0.0,
-            contrast: 0.0,
-            edge_density: 0.0,
-            colorfulness: 0.0,
-            entropy: 0.0,
-        };
-    }
-    let brightness = sum / count;
-    let variance = (sum_sq / count) - brightness * brightness;
-    let width = rgb.width() as usize;
-    let height = rgb.height() as usize;
     let mut edges = 0usize;
     let mut comparisons = 0usize;
-    let raw = rgb.as_raw();
-    for y in 0..height.saturating_sub(1) {
-        for x in 0..width.saturating_sub(1) {
-            let offset = (y * width + x) * 3;
-            let right = (y * width + x + 1) * 3;
-            let down = ((y + 1) * width + x) * 3;
-            let luma = |offset: usize| {
-                0.2126 * f64::from(raw[offset])
-                    + 0.7152 * f64::from(raw[offset + 1])
-                    + 0.0722 * f64::from(raw[offset + 2])
-            };
-            if (luma(offset) - luma(right)).abs() > 24.0 || (luma(offset) - luma(down)).abs() > 24.0
-            {
-                edges += 1;
+    let row_stride = width * channels;
+
+    for (sy, y) in (0..height).step_by(step).enumerate() {
+        let row_base = y * row_stride;
+        let mut prev_luma = 0u8;
+        for (sx, x) in (0..width).step_by(step).enumerate() {
+            let offset = row_base + x * channels;
+            let red = i32::from(raw[offset]);
+            let green = i32::from(raw[offset + 1]);
+            let blue = i32::from(raw[offset + 2]);
+            let luma = ((54 * red + 183 * green + 19 * blue + 128) >> 8) as u8;
+            let luma_u64 = u64::from(luma);
+            sum += luma_u64;
+            sum_sq += luma_u64 * luma_u64;
+            count += 1;
+            histogram[luma as usize] += 1;
+            rg_sum += i64::from(red - green);
+            yb_sum_2x += i64::from(red + green - 2 * blue);
+            if sx > 0 && sy > 0 {
+                let left_diff = luma.abs_diff(prev_luma);
+                let up_diff = luma.abs_diff(prev_row[sx]);
+                if left_diff > 24 || up_diff > 24 {
+                    edges += 1;
+                }
+                comparisons += 1;
             }
-            comparisons += 1;
+            prev_row[sx] = luma;
+            prev_luma = luma;
         }
     }
+    let count_f = count as f64;
+    let brightness = sum as f64 / count_f;
+    let variance = (sum_sq as f64 / count_f) - brightness * brightness;
     let mut entropy = 0.0;
     for occurrences in histogram {
         if occurrences > 0 {
-            let probability = occurrences as f64 / count;
+            let probability = occurrences as f64 / count_f;
             entropy -= probability * probability.log2();
         }
     }
@@ -780,7 +1201,8 @@ pub fn visual_stats(image: &DynamicImage) -> VisualStats {
         brightness,
         contrast: variance.max(0.0).sqrt(),
         edge_density: edges as f64 / comparisons.max(1) as f64,
-        colorfulness: ((rg_sum / count).abs() + (yb_sum / count).abs()) / 255.0,
+        colorfulness: ((rg_sum as f64 / count_f).abs() + (0.5 * yb_sum_2x as f64 / count_f).abs())
+            / 255.0,
         entropy,
     }
 }
@@ -856,6 +1278,11 @@ pub fn select_benchmark_images(
     if remaining.len() <= exhaustive_threshold {
         return (measurable.clone(), measurable.clone(), true);
     }
+    remaining.par_iter_mut().for_each(|image| {
+        if image.stats.is_unset() && image.path.is_file() {
+            image.stats = compute_visual_stats_for_path(&image.path);
+        }
+    });
     let target_total = sampled_total.min(remaining.len());
     let screening_target = if target_total > 1 {
         screening_count.min(target_total - 1)
@@ -1346,5 +1773,129 @@ mod tests {
         assert!(exhaustive);
         assert_eq!(screening.len(), images.len());
         assert_eq!(validation.len(), images.len());
+    }
+
+    #[test]
+    fn scan_collection_reads_jpeg_orientation_chroma_and_exact_sha256() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw_jpeg_path = directory.path().join("a_plain.jpg");
+        let rotated_jpeg_path = directory.path().join("b_rotated.jpg");
+        let corrupt_jpeg_path = directory.path().join("c_corrupt.jpg");
+        let alpha_png_path = directory.path().join("d_alpha.png");
+
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 16, Rgb([40, 120, 200])));
+        img.save(&raw_jpeg_path).unwrap();
+
+        // Build a valid JPEG with an APP1 EXIF Orientation=6 (Rotate90) + >64 KiB padding COM segment
+        // to exercise multi-chunk single-pass HashingReader + orientation dimension swapping.
+        let mut jpeg_bytes = fs::read(&raw_jpeg_path).unwrap();
+        let mut exif = b"Exif\0\0II\x2a\x00\x08\x00\x00\x00".to_vec();
+        exif.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+        exif.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        exif.extend_from_slice(&1u32.to_le_bytes()); // count
+        exif.extend_from_slice(&6u16.to_le_bytes()); // Rotate90
+        exif.extend_from_slice(&0u16.to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        app1.extend_from_slice(&exif);
+
+        // Two 40 KiB COM segments (> 64 KiB total before SOF/SOS)
+        let mut com = vec![0xff, 0xfe];
+        com.extend_from_slice(&40_002u16.to_be_bytes());
+        com.resize(com.len() + 40_000, 0x42);
+
+        let mut rotated = Vec::new();
+        rotated.extend_from_slice(&jpeg_bytes[..2]);
+        rotated.extend_from_slice(&app1);
+        rotated.extend_from_slice(&com);
+        rotated.extend_from_slice(&com);
+        rotated.extend_from_slice(&jpeg_bytes[2..]);
+        fs::write(&rotated_jpeg_path, &rotated).unwrap();
+        jpeg_bytes.clear();
+
+        fs::write(&corrupt_jpeg_path, b"not a jpeg at all").unwrap();
+
+        let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            12,
+            10,
+            image::Rgba([10, 20, 30, 128]),
+        ));
+        rgba.save(&alpha_png_path).unwrap();
+
+        let inventory = scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 3);
+        assert_eq!(inventory.unsupported.len(), 1);
+        assert_eq!(
+            inventory.unsupported[0].relative_path,
+            PathBuf::from("c_corrupt.jpg")
+        );
+
+        assert_eq!(
+            inventory.images[0].relative_path,
+            PathBuf::from("a_plain.jpg")
+        );
+        assert_eq!(
+            (inventory.images[0].width, inventory.images[0].height),
+            (32, 16)
+        );
+        assert_eq!(
+            inventory.images[0].sha256,
+            sha256_file(&raw_jpeg_path).unwrap()
+        );
+        assert!(!inventory.images[0].has_alpha);
+
+        assert_eq!(
+            inventory.images[1].relative_path,
+            PathBuf::from("b_rotated.jpg")
+        );
+        assert_eq!(
+            (inventory.images[1].width, inventory.images[1].height),
+            (16, 32)
+        );
+        assert_eq!(
+            inventory.images[1].sha256,
+            sha256_file(&rotated_jpeg_path).unwrap()
+        );
+
+        assert_eq!(
+            inventory.images[2].relative_path,
+            PathBuf::from("d_alpha.png")
+        );
+        assert_eq!(
+            (inventory.images[2].width, inventory.images[2].height),
+            (12, 10)
+        );
+        assert!(inventory.images[2].has_alpha);
+        assert_eq!(
+            inventory.images[2].sha256,
+            sha256_file(&alpha_png_path).unwrap()
+        );
+    }
+
+    #[test]
+    fn select_benchmark_images_populates_visual_stats_lazily_when_sampling() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, rgb) in [
+            ("dark.png", [20, 20, 20]),
+            ("mid.png", [120, 120, 120]),
+            ("bright.png", [240, 240, 240]),
+        ] {
+            let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb(rgb)));
+            img.save(directory.path().join(name)).unwrap();
+        }
+        let inventory = scan_collection(directory.path()).unwrap();
+        assert!(inventory.images.iter().all(|img| img.stats.is_unset()));
+
+        let (screening, validation, exhaustive) =
+            select_benchmark_images(&inventory.images, 1, 3, 1, 2);
+        assert!(!exhaustive);
+        assert!(
+            screening
+                .iter()
+                .chain(&validation)
+                .all(|img| img.stats.brightness > 0.0)
+        );
     }
 }
