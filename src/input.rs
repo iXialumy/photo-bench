@@ -17,6 +17,7 @@ use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 use walkdir::WalkDir;
 
@@ -1085,7 +1086,49 @@ fn parse_exif_thumbnail(tiff: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn compute_visual_stats_for_path(path: &Path) -> VisualStats {
+struct DecodeMemoryGate {
+    budget: u64,
+    in_use: Mutex<u64>,
+    ready: Condvar,
+}
+
+struct DecodeMemoryPermit<'a> {
+    gate: &'a DecodeMemoryGate,
+    reserved: u64,
+}
+
+impl Drop for DecodeMemoryPermit<'_> {
+    fn drop(&mut self) {
+        let mut in_use = self.gate.in_use.lock().expect("decode gate poisoned");
+        *in_use = in_use.saturating_sub(self.reserved);
+        self.gate.ready.notify_all();
+    }
+}
+
+impl DecodeMemoryGate {
+    fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            in_use: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: u64) -> DecodeMemoryPermit<'_> {
+        let mut in_use = self.in_use.lock().expect("decode gate poisoned");
+        while *in_use > 0 && in_use.saturating_add(bytes) > self.budget {
+            in_use = self.ready.wait(in_use).expect("decode gate poisoned");
+        }
+        *in_use = in_use.saturating_add(bytes);
+        DecodeMemoryPermit {
+            gate: self,
+            reserved: bytes,
+        }
+    }
+}
+
+fn compute_visual_stats_for_image(image: &InputImage, gate: &DecodeMemoryGate) -> VisualStats {
+    let path = &image.path;
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1093,15 +1136,19 @@ fn compute_visual_stats_for_path(path: &Path) -> VisualStats {
         .to_ascii_lowercase();
     if matches!(extension.as_str(), "jpg" | "jpeg")
         && let Some(thumbnail) = extract_jpeg_exif_thumbnail(path)
-        && let Ok(image) =
+        && let Ok(thumb) =
             ImageReader::with_format(Cursor::new(thumbnail), ImageFormat::Jpeg).decode()
-        && image.width() >= 16
-        && image.height() >= 16
+        && thumb.width() >= 16
+        && thumb.height() >= 16
     {
-        return visual_stats(&image);
+        return visual_stats(&thumb);
     }
+    let estimated_bytes = u64::from(image.width)
+        .saturating_mul(u64::from(image.height))
+        .saturating_mul(8);
+    let _permit = gate.acquire(estimated_bytes);
     match decode_source_image(path) {
-        Ok((image, _, _)) => visual_stats(&image),
+        Ok((decoded, _, _)) => visual_stats(&decoded),
         Err(_) => VisualStats::default(),
     }
 }
@@ -1269,9 +1316,11 @@ pub fn select_benchmark_images(
     if remaining.len() <= exhaustive_threshold {
         return (measurable.clone(), measurable.clone(), true);
     }
+    const SAMPLING_DECODE_BUDGET: u64 = 512 * 1024 * 1024;
+    let gate = DecodeMemoryGate::new(SAMPLING_DECODE_BUDGET);
     remaining.par_iter_mut().for_each(|image| {
         if image.stats.is_unset() && image.path.is_file() {
-            image.stats = compute_visual_stats_for_path(&image.path);
+            image.stats = compute_visual_stats_for_image(image, &gate);
         }
     });
     let target_total = sampled_total.min(remaining.len());
@@ -1914,5 +1963,28 @@ mod tests {
         let inventory = scan_collection(directory.path()).unwrap();
         assert_eq!(inventory.images.len(), 1);
         assert!(inventory.unsupported.is_empty());
+    }
+
+    #[test]
+    fn decode_memory_gate_bounds_concurrency_and_allows_oversized_single_decode() {
+        let gate = DecodeMemoryGate::new(100);
+        // Oversized single decode must proceed when nothing else is in flight.
+        let oversized = gate.acquire(250);
+        drop(oversized);
+
+        let peak = AtomicU64::new(0);
+        let active = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let _permit = gate.acquire(60);
+                    let now = active.fetch_add(60, Ordering::SeqCst) + 60;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    active.fetch_sub(60, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 60);
     }
 }
