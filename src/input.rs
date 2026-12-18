@@ -129,6 +129,7 @@ pub fn scan_collection_with_progress(
         Unsupported(UnsupportedFile),
     }
 
+    let avif_decode_lock = Mutex::new(());
     let scanned: Vec<Result<ScannedEntry>> = entries
         .into_par_iter()
         .map_init(
@@ -147,6 +148,7 @@ pub fn scan_collection_with_progress(
                         size_bytes,
                         &extension,
                         buffer,
+                        &avif_decode_lock,
                     ) {
                         Ok(image) => ScannedEntry::Image(image),
                         Err(_error) => ScannedEntry::Unsupported(UnsupportedFile {
@@ -740,6 +742,7 @@ fn inspect_image(
     size_bytes: u64,
     extension: &str,
     buffer: &mut [u8],
+    avif_decode_lock: &Mutex<()>,
 ) -> Result<InputImage> {
     if matches!(extension, "jpg" | "jpeg") {
         return inspect_jpeg(path, relative_path, size_bytes, buffer);
@@ -757,7 +760,12 @@ fn inspect_image(
         if avif_is_animated(path) {
             bail!("animated AVIF inputs are not supported");
         }
-        let (image, _, _) = decode_source_image(path)?;
+        // Serialize full AVIF decodes so parallel scan workers never hold multiple 16-bit buffers.
+        let (width, height, has_alpha) = {
+            let _guard = avif_decode_lock.lock().expect("avif decode lock poisoned");
+            let (image, _, _) = decode_source_image(path)?;
+            (image.width(), image.height(), image.color().has_alpha())
+        };
         let sha256 = {
             let mut file = fs::File::open(path)?;
             sha256_reader_with_buf(&mut file, buffer)?
@@ -766,12 +774,12 @@ fn inspect_image(
             path: path.to_path_buf(),
             relative_path,
             size_bytes,
-            width: image.width(),
-            height: image.height(),
+            width,
+            height,
             sha256,
             stats: VisualStats::default(),
             chroma: None,
-            has_alpha: image.color().has_alpha(),
+            has_alpha,
         });
     }
 
