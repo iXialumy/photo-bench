@@ -1,6 +1,9 @@
 use crate::codec::{CodecKind, EncoderSeed, FidelityClass};
 use crate::config::AppConfig;
-use crate::input::{InputImage, InputInventory, select_benchmark_images, write_canonical_png};
+use crate::input::{
+    InputImage, InputInventory, decode_source_image, select_benchmark_images,
+    write_decoded_canonical_png,
+};
 use crate::metrics::measure;
 use crate::pipeline::{
     ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
@@ -326,14 +329,20 @@ fn prepare_references(
         let output = workdir
             .join("references")
             .join(format!("{}.png", image.sha256));
-        if let Err(error) = write_canonical_png(&image.path, &output) {
-            progress.log(format!(
-                "! skipping undecodable image {}: {error:#}",
-                image.relative_path.display()
-            ));
-            bar.inc(1);
-            continue;
-        }
+        let (decoded, icc, _) = match decode_source_image(&image.path) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                progress.log(format!(
+                    "! skipping undecodable image {}: {error:#}",
+                    image.relative_path.display()
+                ));
+                bar.inc(1);
+                continue;
+            }
+        };
+        write_decoded_canonical_png(&decoded, icc, &output).with_context(|| {
+            format!("creating canonical reference for {}", image.path.display())
+        })?;
         references.insert(image.sha256.clone(), output);
         bar.inc(1);
     }
@@ -1660,6 +1669,34 @@ mod tests {
             .find(|img| img.relative_path == Path::new("valid.png"))
             .unwrap();
         assert!(references.contains_key(&valid_image.sha256));
+    }
+
+    #[test]
+    fn prepare_references_propagates_reference_write_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid_path = directory.path().join("valid.png");
+        // Using a regular file as workdir guarantees reference PNG creation fails on write.
+        let blocked_workdir = directory.path().join("not-a-dir");
+        fs::write(&blocked_workdir, b"blocker").unwrap();
+
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([80, 120, 160]),
+        ))
+        .save(&valid_path)
+        .unwrap();
+
+        let inventory = crate::input::scan_collection(directory.path()).unwrap();
+        assert_eq!(inventory.images.len(), 1);
+
+        let error = prepare_references(&inventory.images, &[], &blocked_workdir, &Progress::off())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("creating canonical reference for")
+        );
     }
 
     #[test]

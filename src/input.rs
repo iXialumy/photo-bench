@@ -1272,6 +1272,14 @@ fn unique_temporary_path(destination: &Path) -> PathBuf {
 
 pub fn write_canonical_png(source: &Path, destination: &Path) -> Result<(u32, u32)> {
     let (image, icc, _) = decode_source_image(source)?;
+    write_decoded_canonical_png(&image, icc, destination)
+}
+
+pub(crate) fn write_decoded_canonical_png(
+    image: &DynamicImage,
+    icc: Option<Vec<u8>>,
+    destination: &Path,
+) -> Result<(u32, u32)> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
