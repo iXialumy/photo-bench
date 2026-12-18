@@ -7,7 +7,9 @@ const CONVERSION_TEMPLATE: &str =
 const DETAILED_CONVERSION_TEMPLATE: &str = "{spinner} converting [{bar:24}] {pos}/{len} photos  {photo_rate}  eta {avg_eta}  {elapsed}\n  {wide_msg}";
 const EXTRAS_TEMPLATE: &str = "{spinner} sidecars & unsupported files [{bar:30}] {pos}/{len}";
 use crate::codec::{CodecKind, EncoderSeed, EncoderSettings};
-use crate::input::{InputImage, UnsupportedFile, hash_file, scan_collection_with_progress};
+use crate::input::{
+    InputImage, UnsupportedFile, hash_file, scan_collection_with_progress, sha256_file,
+};
 use crate::pipeline::{
     EncoderInputMode, ToolPaths, decode_for_metric, encode_image, encoder_input_mode,
     prepare_intermediate, source_has_orientation_transform,
@@ -272,13 +274,19 @@ pub fn convert_collection(
         }
         let mut is_resumed = false;
         let key = image.relative_path.to_string_lossy().to_string();
+        let entry_matches_source = |entry: &ConversionStateEntry| {
+            entry.source_sha256 == image.sha256
+                || sha256_file(&image.path).is_ok_and(|hash| hash == entry.source_sha256)
+        };
         if let Some(entry) = state.entries.get(&key)
-            && entry.source_sha256 == image.sha256
+            && entry_matches_source(entry)
             && entry.output.is_file()
-            && hash_file(&entry.output).is_ok_and(|hash| {
-                hash != entry.output_sha256
-                    && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
-            })
+            && !file_matches_hash(
+                &entry.output,
+                &entry.output_sha256,
+                entry.previous_output_sha256.as_deref(),
+            )
+            .unwrap_or(false)
         {
             bail!(
                 "refusing to overwrite modified conversion output {}",
@@ -286,9 +294,9 @@ pub fn convert_collection(
             );
         }
         let converted = if let Some(entry) = state.entries.get(&key).cloned()
-            && entry.source_sha256 == image.sha256
+            && entry_matches_source(&entry)
             && entry.output.is_file()
-            && hash_file(&entry.output).is_ok_and(|hash| hash == entry.output_sha256)
+            && file_matches_hash(&entry.output, &entry.output_sha256, None).unwrap_or(false)
         {
             is_resumed = true;
             resume_conversion(image, input_root, &entry, seed.codec, tools, options)?
@@ -539,13 +547,25 @@ fn state_artifacts(state: &ConversionState) -> Vec<TrackedArtifact> {
         .collect()
 }
 
+fn file_matches_hash(path: &Path, expected: &str, previous: Option<&str>) -> Result<bool> {
+    let blake3 = hash_file(path)?;
+    if blake3 == expected || previous == Some(blake3.as_str()) {
+        return Ok(true);
+    }
+    // Compatibility fallback for conversion state files written with SHA-256 before BLAKE3.
+    let legacy = sha256_file(path)?;
+    Ok(legacy == expected || previous == Some(legacy.as_str()))
+}
+
 fn validate_entry_output_unmodified(entry: &ConversionStateEntry) -> Result<()> {
     if !entry.output.is_file() {
         return Ok(());
     }
-    let hash = hash_file(&entry.output)?;
-    if hash != entry.output_sha256 && entry.previous_output_sha256.as_deref() != Some(hash.as_str())
-    {
+    if !file_matches_hash(
+        &entry.output,
+        &entry.output_sha256,
+        entry.previous_output_sha256.as_deref(),
+    )? {
         bail!(
             "refusing to overwrite modified conversion output {}",
             entry.output.display()
@@ -558,8 +578,11 @@ fn validate_tracked_artifact_unmodified(artifact: &TrackedArtifact) -> Result<()
     if !artifact.path.is_file() {
         return Ok(());
     }
-    let hash = hash_file(&artifact.path)?;
-    if hash != artifact.sha256 && artifact.previous_sha256.as_deref() != Some(hash.as_str()) {
+    if !file_matches_hash(
+        &artifact.path,
+        &artifact.sha256,
+        artifact.previous_sha256.as_deref(),
+    )? {
         bail!(
             "refusing to overwrite modified conversion artifact {}",
             artifact.path.display()
@@ -1959,5 +1982,32 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn legacy_sha256_conversion_state_validates_unmodified_and_rejects_modified_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("photo.avif");
+        fs::write(&output, b"encoded-bytes").unwrap();
+        let legacy_sha256 = sha256_file(&output).unwrap();
+
+        let entry = ConversionStateEntry {
+            source_sha256: "src".into(),
+            output: output.clone(),
+            action: "converted".into(),
+            output_sha256: legacy_sha256.clone(),
+            previous_output_sha256: None,
+        };
+        let artifact = TrackedArtifact {
+            path: output.clone(),
+            sha256: legacy_sha256,
+            previous_sha256: None,
+        };
+        assert!(validate_entry_output_unmodified(&entry).is_ok());
+        assert!(validate_tracked_artifact_unmodified(&artifact).is_ok());
+
+        fs::write(&output, b"tampered-bytes").unwrap();
+        assert!(validate_entry_output_unmodified(&entry).is_err());
+        assert!(validate_tracked_artifact_unmodified(&artifact).is_err());
     }
 }
