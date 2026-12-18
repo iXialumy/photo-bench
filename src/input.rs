@@ -1072,9 +1072,10 @@ fn compute_visual_stats_for_image(image: &InputImage, gate: &DecodeMemoryGate) -
     {
         return visual_stats(&thumb);
     }
+    // Reserve 24 bytes/pixel to cover 16-bit RGBA decoding plus temporary color-normalization buffers.
     let estimated_bytes = u64::from(image.width)
         .saturating_mul(u64::from(image.height))
-        .saturating_mul(8);
+        .saturating_mul(24);
     let _permit = gate.acquire(estimated_bytes);
     match decode_source_image(path) {
         Ok((decoded, _, _)) => visual_stats(&decoded),
